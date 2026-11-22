@@ -5,3 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+directories = "6"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1.52", features = ["rt", "macros", "net", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+ring = "0.17"
+if-addrs = "0.14"

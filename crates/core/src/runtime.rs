@@ -1,0 +1,657 @@
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use tokio::{
+    net::UdpSocket,
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+};
+use uuid::Uuid;
+
+use crate::{
+    discovery::{self, local_ip, Candidate, Device, Packet, Seen},
+    pairing::{self, Invitation, Target},
+    store::{fingerprint, valid_name, Config, Identity, Store},
+    Peer, Result, Role,
+};
+
+pub enum Command {
+    SaveProfile { name: String, role: Role },
+    Scan,
+    Arm,
+    Pair(SocketAddrV4, Option<Uuid>),
+    Decide { token: u64, approve: bool },
+    Cancel,
+    Remove(Uuid),
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Pairing {
+    #[default]
+    Idle,
+    Listening,
+    Connecting,
+    Compare {
+        token: u64,
+        name: String,
+        code: String,
+    },
+    Confirmed {
+        token: u64,
+    },
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub ready: bool,
+    pub name: String,
+    pub role: Role,
+    pub port: u16,
+    pub discovery_port: u16,
+    pub addresses: Vec<Ipv4Addr>,
+    pub candidates: Vec<Candidate>,
+    pub peers: Vec<Peer>,
+    pub pairing: Pairing,
+    pub error: Option<String>,
+}
+
+type Shared = Arc<RwLock<Snapshot>>;
+
+pub struct Runtime {
+    commands: mpsc::Sender<Command>,
+    state: Shared,
+    stop: Option<oneshot::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Runtime {
+    pub fn start(wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+        let path =
+            directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("mouse-keyboard"));
+        Self::spawn(path, Ipv4Addr::UNSPECIFIED, None, wake)
+    }
+
+    fn spawn(
+        path: Option<PathBuf>,
+        ip: Ipv4Addr,
+        ports: Option<(u16, u16)>,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (commands, rx) = mpsc::channel(16);
+        let (stop, shutdown) = oneshot::channel();
+        let state = Arc::new(RwLock::new(Snapshot::default()));
+        let shared = state.clone();
+        let worker = thread::Builder::new()
+            .name("mouse-keyboard-runtime".into())
+            .spawn(move || {
+                let result = (|| -> Result<()> {
+                    let path = path.ok_or("找不到本机用户数据目录。")?;
+                    let store = Store::open(path)?;
+                    let name = std::env::var("COMPUTERNAME")
+                        .ok()
+                        .or_else(|| std::env::var("HOSTNAME").ok())
+                        .filter(|name| valid_name(name))
+                        .unwrap_or_else(|| "本机".into());
+                    let (config, identity) = store.load(name)?;
+                    let (udp, quic) = ports.unwrap_or((config.discovery_port, config.pairing_port));
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(async {
+                            let mut state =
+                                Worker::new(store, config, identity, ip, udp, quic).await?;
+                            state.run(rx, shutdown, &shared, &wake).await
+                        })
+                })();
+                if let Err(error) = result {
+                    publish(
+                        &shared,
+                        Snapshot {
+                            error: Some(error.to_string()),
+                            ..Snapshot::default()
+                        },
+                        &wake,
+                    );
+                }
+            })?;
+        Ok(Self {
+            commands,
+            state,
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.state.read().unwrap().clone()
+    }
+
+    pub fn send(&self, command: Command) -> std::result::Result<(), &'static str> {
+        self.commands.try_send(command).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => "操作繁忙，请稍后重试。",
+            mpsc::error::TrySendError::Closed(_) => "后台服务已停止。",
+        })
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn publish(state: &Shared, snapshot: Snapshot, wake: &impl Fn()) {
+    {
+        let mut current = state.write().unwrap();
+        if *current == snapshot {
+            return;
+        }
+        *current = snapshot;
+    }
+    wake();
+}
+
+struct Worker {
+    store: Store,
+    config: Config,
+    device_id: Uuid,
+    local_fingerprint: [u8; 32],
+    udp: UdpSocket,
+    discovery_port: u16,
+    endpoint: quinn::Endpoint,
+    port: u16,
+    addresses: Vec<Ipv4Addr>,
+    candidates: HashMap<Uuid, Seen>,
+    tasks: JoinSet<Result<Peer>>,
+    invitation: Option<oneshot::Sender<bool>>,
+    token: u64,
+    armed_until: Option<Instant>,
+    pairing: Pairing,
+    error: Option<String>,
+}
+
+impl Worker {
+    async fn new(
+        store: Store,
+        config: Config,
+        identity: Identity,
+        ip: Ipv4Addr,
+        udp: u16,
+        quic: u16,
+    ) -> Result<Self> {
+        let socket = UdpSocket::bind(SocketAddrV4::new(ip, udp))
+            .await
+            .map_err(|e| format!("无法监听局域网发现端口 {udp}。({e})"))?;
+        socket.set_broadcast(true)?;
+        let endpoint = pairing::endpoint(&identity, SocketAddrV4::new(ip, quic))
+            .map_err(|e| format!("无法启动配对服务（端口 {quic}）。({e})"))?;
+        let port = endpoint.local_addr()?.port();
+        Ok(Self {
+            store,
+            config,
+            device_id: identity.id,
+            local_fingerprint: fingerprint(identity.cert().as_ref()),
+            discovery_port: socket.local_addr()?.port(),
+            udp: socket,
+            endpoint,
+            port,
+            addresses: Vec::new(),
+            candidates: HashMap::new(),
+            tasks: JoinSet::new(),
+            invitation: None,
+            token: 0,
+            armed_until: None,
+            pairing: Pairing::Idle,
+            error: None,
+        })
+    }
+
+    fn device(&self) -> Device {
+        Device {
+            id: self.device_id,
+            name: self.config.name.clone(),
+            role: self.config.role,
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut candidates: Vec<_> = self
+            .candidates
+            .values()
+            .map(|seen| seen.candidate.clone())
+            .collect();
+        candidates.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        Snapshot {
+            ready: true,
+            name: self.config.name.clone(),
+            role: self.config.role,
+            port: self.port,
+            discovery_port: self.discovery_port,
+            addresses: self.addresses.clone(),
+            candidates,
+            peers: self.config.peers.clone(),
+            pairing: self.pairing.clone(),
+            error: self.error.clone(),
+        }
+    }
+
+    async fn run(
+        &mut self,
+        mut commands: mpsc::Receiver<Command>,
+        mut shutdown: oneshot::Receiver<()>,
+        state: &Shared,
+        wake: &impl Fn(),
+    ) -> Result<()> {
+        let (events_tx, mut events) = mpsc::channel(1);
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_scan = Instant::now();
+        let mut bytes = [0; discovery::LIMIT + 1];
+        let mut receive_again = Instant::now();
+        loop {
+            publish(state, self.snapshot(), wake);
+            tokio::select! {
+                _ = &mut shutdown => break,
+                cmd = commands.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    if let Err(err) = self.command(cmd, &events_tx).await {
+                        self.error = Some(err.to_string());
+                    }
+                }
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    self.candidates.retain(|_, seen| seen.until > now);
+                    if self.armed_until.is_some_and(|until| until <= now) {
+                        self.cancel();
+                        self.error = Some("等待配对超时，请重新开启接收。".into());
+                    }
+                    if now >= next_scan {
+                        let _ = self.scan().await;
+                        next_scan = now + Duration::from_secs(5);
+                    }
+                }
+                received = self.udp.recv_from(&mut bytes), if receive_again <= Instant::now() => {
+                    // Windows can surface oversized UDP packets as WSAEMSGSIZE.
+                    let (len, source) = match received {
+                        Ok(packet) => packet,
+                        Err(error) if matches!(error.raw_os_error(), Some(10040 | 10054)) => continue,
+                        Err(error) => {
+                            self.error = Some(format!("局域网发现暂时中断，正在重试。({error})"));
+                            receive_again = Instant::now() + Duration::from_secs(1);
+                            continue;
+                        }
+                    };
+                    if let Some((packet, candidate)) = Packet::parse(&bytes[..len], source, self.device_id) {
+                        if packet.query {
+                            let reply = Packet::encode(self.device(), self.port, false);
+                            let _ = self.udp.send_to(&reply, source).await;
+                        }
+                        if self.candidates.len() < discovery::MAX_CANDIDATES || self.candidates.contains_key(&candidate.id) {
+                            self.candidates.insert(candidate.id, Seen { candidate, until: Instant::now() + discovery::TTL });
+                        }
+                    }
+                }
+                incoming = self.endpoint.accept() => {
+                    let Some(incoming) = incoming else { break };
+                    let local = matches!(incoming.remote_address(), SocketAddr::V4(addr) if local_ip(*addr.ip()));
+                    if local && self.armed_until.is_some_and(|until| until > Instant::now()) && self.tasks.is_empty() {
+                        if incoming.remote_address_validated() {
+                            self.begin(Target::Inbound(Box::new(incoming)), &events_tx);
+                        } else {
+                            let _ = incoming.retry();
+                        }
+                    } else {
+                        incoming.refuse();
+                    }
+                }
+                Some(invitation) = events.recv() => {
+                    if !matches!(self.pairing, Pairing::Connecting) || invitation.generation != self.token { continue; }
+                    if let Err(error) = self.config.allow_pair(&invitation.peer).and_then(|()| {
+                        if invitation.peer.fingerprint == self.local_fingerprint {
+                            Err("不能与本机身份配对。".into())
+                        } else { Ok(()) }
+                    }) {
+                        self.cancel();
+                        self.error = Some(error.to_string());
+                    } else {
+                        self.pairing = Pairing::Compare { token: self.token, name: invitation.peer.name, code: invitation.code };
+                        self.invitation = Some(invitation.decision);
+                    }
+                }
+                Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    self.invitation = None;
+                    // Cancellation or revocation can race a completed task. Only
+                    // the still-approved attempt may write to the trusted store.
+                    if matches!(self.pairing, Pairing::Confirmed { .. }) {
+                        if let Err(error) = result.map_err(Into::into).and_then(|p| p).and_then(|peer| self.add(peer)) {
+                            self.error = Some(error.to_string());
+                        }
+                    } else if !matches!(self.pairing, Pairing::Idle) {
+                        if let Err(error) = result.map_err(Into::into).and_then(|p| p) {
+                            self.error = Some(error.to_string());
+                        }
+                    }
+                    self.pairing = Pairing::Idle;
+                }
+            }
+        }
+        self.endpoint.close(0_u8.into(), b"shutdown");
+        Ok(())
+    }
+
+    fn begin(&mut self, target: Target, events: &mpsc::Sender<Invitation>) {
+        self.armed_until = None;
+        self.pairing = Pairing::Connecting;
+        self.error = None;
+        // Reject queued invitations from any previous connection.
+        self.token = self.token.wrapping_add(1);
+        let local = self.device();
+        let events = events.clone();
+        self.tasks
+            .spawn(pairing::pair(target, local, events, self.token));
+    }
+
+    fn cancel(&mut self) {
+        self.armed_until = None;
+        self.invitation = None;
+        self.tasks.abort_all();
+        self.pairing = Pairing::Idle;
+    }
+
+    async fn scan(&mut self) -> Result<()> {
+        let query = Packet::encode(self.device(), self.port, true);
+        self.addresses.clear();
+        let mut broadcasts = Vec::new();
+        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+            for interface in interfaces {
+                if let if_addrs::IfAddr::V4(ip) = interface.addr {
+                    if local_ip(ip.ip) && !ip.ip.is_loopback() {
+                        self.addresses.push(ip.ip);
+                        broadcasts.extend(ip.broadcast);
+                    }
+                }
+            }
+        }
+        self.addresses.sort_unstable();
+        self.addresses.dedup();
+        broadcasts.push(Ipv4Addr::BROADCAST);
+        broadcasts.sort_unstable();
+        broadcasts.dedup();
+        let mut sent = false;
+        let mut error = None;
+        for destination in broadcasts {
+            let result = self
+                .udp
+                .send_to(&query, SocketAddrV4::new(destination, self.discovery_port))
+                .await;
+            match result {
+                Ok(_) => sent = true,
+                Err(err) => error = Some(err),
+            }
+        }
+        if let Some(error) = error.filter(|_| !sent) {
+            return Err(format!("无法发送局域网发现广播。({error})").into());
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, candidate: Config) -> Result<()> {
+        self.store
+            .save(&candidate)
+            .map_err(|e| format!("无法保存配置。({e})"))?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    fn add(&mut self, peer: Peer) -> Result<()> {
+        self.config.allow_pair(&peer)?;
+        let mut config = self.config.clone();
+        config.peers.retain(|p| p.id != peer.id);
+        config.peers.push(peer);
+        self.commit(config)
+    }
+
+    async fn command(&mut self, command: Command, events: &mpsc::Sender<Invitation>) -> Result<()> {
+        self.error = None;
+        match command {
+            Command::SaveProfile { name, role } => {
+                let name = name.trim();
+                if !valid_name(name) {
+                    return Err("设备名称须为 1–32 个字符。".into());
+                }
+                let mut config = self.config.clone();
+                config.name = name.into();
+                config.role = role;
+                self.cancel();
+                self.commit(config)?;
+                let _ = self.scan().await;
+            }
+            Command::Remove(id) => {
+                self.cancel();
+                let mut config = self.config.clone();
+                config.peers.retain(|peer| peer.id != id);
+                self.commit(config)?;
+            }
+            Command::Scan => self.scan().await?,
+            Command::Arm => {
+                self.ensure_pairable()?;
+                self.armed_until = Some(Instant::now() + pairing::TIMEOUT);
+                self.pairing = Pairing::Listening;
+            }
+            Command::Pair(addr, id) => {
+                self.ensure_pairable()?;
+                if !local_ip(*addr.ip()) || addr.port() < 1024 {
+                    return Err("请输入本地 IPv4 地址及有效端口。".into());
+                }
+                self.begin(Target::Outbound(self.endpoint.clone(), addr, id), events);
+            }
+            Command::Decide { token, approve } => {
+                if !matches!(self.pairing, Pairing::Compare { token: current, .. } if current == token)
+                {
+                    return Err("配对已失效，请重新发起。".into());
+                }
+                if let Some(decision) = self.invitation.take() {
+                    decision
+                        .send(approve)
+                        .map_err(|_| "配对已结束，请重新发起。")?;
+                    self.pairing = Pairing::Confirmed { token };
+                }
+            }
+            Command::Cancel => self.cancel(),
+        }
+        Ok(())
+    }
+
+    fn ensure_pairable(&self) -> Result<()> {
+        if self.config.role == Role::Unselected {
+            return Err("请先在偏好设置中选择设备角色。".into());
+        }
+        if self.pairing != Pairing::Idle || !self.tasks.is_empty() {
+            return Err("已有配对操作正在进行。".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(dir: &tempfile::TempDir) -> Runtime {
+        Runtime::spawn(
+            Some(dir.path().into()),
+            Ipv4Addr::LOCALHOST,
+            Some((0, 0)),
+            || {},
+        )
+        .unwrap()
+    }
+
+    fn wait(runtime: &Runtime, predicate: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = runtime.snapshot();
+            if predicate(&state) {
+                return state;
+            }
+            assert!(
+                Instant::now() < until,
+                "runtime timeout: ready={}, pairing={:?}, error={:?}",
+                state.ready,
+                std::mem::discriminant(&state.pairing),
+                state.error
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn set_role(runtime: &Runtime, name: &str, role: Role) -> Snapshot {
+        wait(runtime, |s| s.ready);
+        runtime
+            .send(Command::SaveProfile {
+                name: name.into(),
+                role,
+            })
+            .unwrap();
+        wait(runtime, |s| s.role == role)
+    }
+
+    fn compare(runtime: &Runtime) -> (u64, String) {
+        let s = wait(runtime, |s| matches!(s.pairing, Pairing::Compare { .. }));
+        let Pairing::Compare { token, code, .. } = s.pairing else {
+            unreachable!()
+        };
+        (token, code)
+    }
+
+    #[test]
+    fn two_runtimes_pair_over_quic_only_after_both_confirm_and_revoke_persists() {
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let a = start(&a_dir);
+        let b = start(&b_dir);
+        set_role(&a, "Studio", Role::Server);
+        let b_state = set_role(&b, "Laptop", Role::Client);
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, b_state.port);
+
+        // An unarmed device must refuse a connection.
+        a.send(Command::Pair(address, None)).unwrap();
+        wait(&a, |s| s.error.is_some() && s.pairing == Pairing::Idle);
+        assert!(b.snapshot().peers.is_empty());
+
+        b.send(Command::Arm).unwrap();
+        wait(&b, |s| s.pairing == Pairing::Listening);
+        a.send(Command::Pair(address, None)).unwrap();
+        let (a_token, a_code) = compare(&a);
+        let (b_token, b_code) = compare(&b);
+        assert_eq!(a_code, b_code);
+        a.send(Command::Decide {
+            token: a_token,
+            approve: true,
+        })
+        .unwrap();
+        wait(&a, |s| matches!(s.pairing, Pairing::Confirmed { .. }));
+        assert!(a.snapshot().peers.is_empty());
+        assert!(b.snapshot().peers.is_empty());
+        b.send(Command::Decide {
+            token: b_token,
+            approve: true,
+        })
+        .unwrap();
+        let a_state = wait(&a, |s| s.peers.len() == 1);
+        let b_state = wait(&b, |s| s.peers.len() == 1);
+        assert_eq!(a_state.peers[0].name, "Laptop");
+        assert_eq!(b_state.peers[0].name, "Studio");
+        let switched = set_role(&a, "Studio", Role::Client);
+        assert_eq!(switched.peers, a_state.peers);
+        drop(a);
+        drop(b);
+
+        let a = start(&a_dir);
+        let reloaded = wait(&a, |s| s.ready);
+        assert_eq!(reloaded.peers, a_state.peers);
+        assert_eq!(reloaded.role, Role::Client);
+        a.send(Command::Remove(a_state.peers[0].id)).unwrap();
+        wait(&a, |s| s.peers.is_empty());
+        drop(a);
+        assert!(wait(&start(&a_dir), |s| s.ready).peers.is_empty());
+    }
+
+    #[test]
+    fn a_stale_approval_cannot_save_a_cancelled_attempt() {
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let a = start(&a_dir);
+        let b = start(&b_dir);
+        set_role(&a, "Studio", Role::Server);
+        let remote = set_role(&b, "Laptop", Role::Client);
+        b.send(Command::Arm).unwrap();
+        wait(&b, |s| s.pairing == Pairing::Listening);
+        a.send(Command::Pair(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, remote.port),
+            None,
+        ))
+        .unwrap();
+        let (a_token, _) = compare(&a);
+        let (b_token, _) = compare(&b);
+        a.send(Command::Cancel).unwrap();
+        wait(&a, |s| s.pairing == Pairing::Idle);
+        a.send(Command::Decide {
+            token: a_token,
+            approve: true,
+        })
+        .unwrap();
+        b.send(Command::Decide {
+            token: b_token,
+            approve: true,
+        })
+        .unwrap();
+        wait(&a, |s| s.error.is_some());
+        wait(&b, |s| s.pairing == Pairing::Idle);
+        assert!(a.snapshot().peers.is_empty());
+        assert!(b.snapshot().peers.is_empty());
+    }
+
+    #[test]
+    fn udp_query_gets_real_unicast_reply_with_active_quic_port() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let service = start(&dir);
+        let state = wait(&service, |s| s.ready);
+        let port = state.discovery_port;
+        let device = Device {
+            id: Uuid::new_v4(),
+            name: "Probe".into(),
+            role: Role::Server,
+        };
+        socket
+            .send_to(
+                &Packet::encode(device.clone(), 47834, true),
+                (Ipv4Addr::LOCALHOST, port),
+            )
+            .unwrap();
+        let mut body = [0; discovery::LIMIT];
+        let (len, source) = socket.recv_from(&mut body).unwrap();
+        let (reply, _) = Packet::parse(&body[..len], source, device.id).unwrap();
+        assert!(!reply.query);
+        assert_eq!(reply.port, state.port);
+        assert_eq!(
+            wait(&service, |s| !s.candidates.is_empty()).candidates[0].name,
+            "Probe"
+        );
+    }
+}
