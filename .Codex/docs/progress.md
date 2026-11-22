@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-M0 初始化：spec 已批准，Rust workspace、文档与 CI 已建立；准备首个提交和 private 远端。
+M0 已完成：独立 Rust workspace、文档、private GitHub 仓库已建立并推送，Windows/macOS CI 通过。
 
 ## 已完成
 
@@ -12,9 +12,16 @@ M0 初始化：spec 已批准，Rust workspace、文档与 CI 已建立；准备
 - core/platform/app 三个成员，仅初始化占位，无上游产品代码导入。
 - 本机 format、clippy、test、release 构建及初始化提示验证通过；test 为 0 行为测试。
 
+## 远端与验证
+
+- 仓库：https://github.com/channingkuo/mouse-keyboard（PRIVATE）。
+- 初始化代码提交：abca390f016a0859d3947905bd44738c85a860fe。
+- CI：https://github.com/channingkuo/mouse-keyboard/actions/runs/44989026393（Windows/macOS 均成功）。
+- 文档审查通过，无重要问题。
+
 ## 进行中
 
-- 首次提交、gh 创建 private 仓库、推送与 CI 验证。
+无；下一阶段 M1 尚未开始。
 
 ## 待办
 

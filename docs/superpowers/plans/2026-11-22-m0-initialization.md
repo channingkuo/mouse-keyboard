@@ -66,11 +66,11 @@
 
 **Interfaces:** origin=https://github.com/channingkuo/mouse-keyboard.git；upstream=https://github.com/XxMinor/mykvm.git，仅 origin 用于推送。
 
-- [ ] git init -b main；设置独立 upstream 只读抓取来源，不从上游创建本项目历史。
-- [ ] 完成检查后创建 Conventional Commit：chore: 初始化 mouse-keyboard 独立工程。
-- [ ] gh repo create channingkuo/mouse-keyboard --private --source=. --remote=origin --push。
-- [ ] gh repo view --json url,visibility 验证 PRIVATE；对照本地 HEAD 与远端 main SHA。
-- [ ] 查看首个 CI 直至完成，失败则修复初始化问题；保存 checkpoint，后续阶段保持未实现状态。
+- [x] git init -b main；设置独立 upstream 只读抓取来源，不从上游创建本项目历史。
+- [x] 完成检查后创建 Conventional Commit：chore: 初始化 mouse-keyboard 独立工程。
+- [x] gh repo create channingkuo/mouse-keyboard --private --source=. --remote=origin --push。
+- [x] gh repo view --json url,visibility 验证 PRIVATE；对照本地 HEAD 与远端 main SHA。
+- [x] 查看首个 CI 直至完成，失败则修复初始化问题；保存 checkpoint，后续阶段保持未实现状态。
 
 ## 后续交接
 
