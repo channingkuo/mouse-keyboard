@@ -86,7 +86,7 @@ impl Settings {
         let mut visuals = egui::Visuals::light();
         visuals.override_text_color = Some(INK);
         visuals.selection.bg_fill = Color32::from_rgb(214, 229, 255);
-        visuals.selection.stroke = egui::Stroke::new(1.0, BLUE);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, BLUE);
         ctx.set_visuals(visuals);
         ctx.style_mut(|style| {
             style.spacing.item_spacing = egui::vec2(10.0, 10.0);
@@ -498,7 +498,7 @@ fn parse_address(value: &str) -> Option<SocketAddrV4> {
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(Color32::WHITE)
-        .stroke(egui::Stroke::new(1.0, LINE))
+        .stroke(egui::Stroke::new(1.0_f32, LINE))
         .corner_radius(9)
         .inner_margin(Margin::same(15))
         .show(ui, |ui| {
