@@ -4,31 +4,36 @@
 
 ## 当前状态
 
-M0 已完成：独立 Rust workspace、文档、private GitHub 仓库已建立并推送，Windows/macOS CI 通过。
+M1 本轮实现、本机验证与双平台 CI 已完成并推送；Windows 实机/最低系统/休眠等验收保留待办，不宣称全部平台验收完成。
 
 ## 已完成
 
-- 用户确认局域网、不增加额外硬件和 private 仓库。
-- core/platform/app 三个成员，仅初始化占位，无上游产品代码导入。
-- 本机 format、clippy、test、release 构建及初始化提示验证通过；test 为 0 行为测试。
+- M0 独立 workspace、private GitHub 仓库与 Windows/macOS CI。
+- M1 实施计划、原生托盘、无窗启动、三页 egui 配置壳、关闭隐藏与退出。
+- 外层 winit 管理托盘和退出，首次 Open 才创建窗口；重开不依赖隐藏 HWND 的 WM_PAINT。
+- 12 项行为测试、README 四项检查、原生 smoke 20 次关开与退出。
+- macOS 真实菜单/关闭按钮 20 次循环、同一窗口复用、最小化恢复、accessory 无 Dock、真实菜单退出。
+- 独立审查的四项 Important 已修正；完整单实例关窗 CPU/RSS 基线已记录。
 
 ## 远端与验证
 
 - 仓库：https://github.com/channingkuo/mouse-keyboard（PRIVATE）。
-- 初始化代码提交：abca390f016a0859d3947905bd44738c85a860fe。
-- CI：https://github.com/channingkuo/mouse-keyboard/actions/runs/44989026393（Windows/macOS 均成功）。
-- 文档审查通过，无重要问题。
+- 生命周期提交：96c7253；托盘/窗口实现：2fe0770。
+- 实现 CI：https://github.com/channingkuo/mouse-keyboard/actions/runs/44990802620（Windows/macOS 均通过）。
+- 详细证据：docs/maintenance/002-M1验证记录.md。
 
 ## 进行中
 
-M1 实施中：实施计划和窗口生命周期已实现，4 项行为测试通过；待托盘/GUI 集成与实机验证。
+无代码工作；最终文档 checkpoint 随本轮提交推送。
 
 ## 待办
 
-- M1：先制定托盘/egui 生命周期验证计划，再实现无窗启动、配置页开关与双平台构建。
-- M2–M5：按已批准技术方案迁移配对、输入、布局、剪贴板并完成实机矩阵。
+- M1：Windows 实机菜单/隐窗唤醒/Explorer 重启/退出、Intel Mac、最低系统、休眠恢复和完整中文字形视觉验收。
+- M2：配置、身份、发现与配对迁移审计及独立 runtime。
+- M3–M5：按已批准设计迁移输入、布局、剪贴板并完成实机矩阵。
 
 ## 风险与限制
 
-- GUI、输入和通信均未实现，不能作为可用 KVM 使用。
-- 双平台 CI 不代替真实设备组合测试；平台基线、性能与签名仍需验证。
+- M1 仅界面预览；角色/共享等功能禁用，不能作为可用 KVM。
+- CI 编译不能替代平台交互；MSRV、最低 OS、签名/安装包仍未验证。
+- 共享实现后需重新验证焦点暂停、关窗不重建会话及资源指标。

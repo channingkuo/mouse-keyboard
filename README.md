@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-M0：设计已批准，独立 workspace 与 CI 骨架初始化。**目前没有托盘、egui、网络通信或输入共享功能，不是可用的 KVM 软件。** 下一阶段验证双平台托盘与配置窗口生命周期，再逐模块迁移上游核心。
+M1：已实现无窗启动、原生托盘菜单和三页 egui 配置窗口；关闭配置页后继续后台运行。macOS 已验证真实菜单与关闭按钮连续 20 次开关和最小化恢复。**目前没有网络、配对或键鼠共享功能，配置页为明确标注的界面预览，功能操作暂不可用。** Windows 实机交互与休眠恢复尚未验证；完整证据见 M1 验证记录。
 
 ## 文档
 
@@ -14,7 +14,8 @@ M0：设计已批准，独立 workspace 与 CI 骨架初始化。**目前没有�
 - [需求 001](docs/requirements/001-精简版键鼠共享.md)
 - [技术方案 001](docs/architecture/001-托盘与egui技术方案.md)
 - [已批准 Spec](docs/superpowers/specs/2026-11-22-mouse-keyboard-design.md)
-- [M0 初始化计划](docs/superpowers/plans/2026-11-22-m0-initialization.md)
+- [M1 实施计划](docs/superpowers/plans/2026-11-22-m1-tray-egui.md)
+- [M1 验证记录](docs/maintenance/002-M1验证记录.md)
 - [上游来源与迁移记录](docs/upstream/001-来源与迁移记录.md)
 - [阶段进展](.Codex/docs/progress.md)
 
@@ -37,7 +38,15 @@ cargo test --workspace --locked
 cargo build --workspace --release --locked
 ```
 
-`cargo run -p mouse-keyboard` 当前仅输出初始化提示并退出。现阶段没有行为测试；test 命令验证测试/文档构建链路，不代表共享行为通过测试。
+`cargo run -p mouse-keyboard --release --locked` 无窗启动；从菜单栏/系统托盘打开配置页或退出。macOS 使用 accessory，不占 Dock；Windows 构建不创建控制台。三项配置入口复用同一窗口，关闭仅隐藏。
+
+可在交互式桌面手动运行原生生命周期 smoke：
+
+```sh
+cargo run -p mouse-keyboard --example lifecycle_smoke --release --locked
+```
+
+该程序复用生产 Host，自动注入三页打开和 20 次关闭事件后退出；实际菜单点击仍需平台操作验收。12 项行为测试覆盖 app 生命周期，不代表输入共享通过测试。GUI 依赖只存在于 app；系统中文字体只读加载，不随程序分发。
 
 ## 来源与许可
 
