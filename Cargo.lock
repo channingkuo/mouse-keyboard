@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-keyboard"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ab_glyph",
  "eframe",
@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-keyboard-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "directories",
  "if-addrs",
@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-keyboard-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",

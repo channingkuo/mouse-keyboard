@@ -5,7 +5,8 @@ use std::{
 
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Ui};
 use mouse_keyboard_core::{
-    input::Edge, Command, Pairing, Peer, Role, Runtime, SharingState, Snapshot, PAIRING_PORT,
+    input::Edge, Command, Language, Pairing, Peer, Role, Runtime, SharingState, Snapshot,
+    PAIRING_PORT,
 };
 
 use crate::lifecycle::Page;
@@ -73,7 +74,7 @@ const RED: Color32 = Color32::from_rgb(170, 55, 42);
 
 pub struct Settings {
     runtime: Option<Arc<Runtime>>,
-    zh: bool,
+    language: Language,
     name: String,
     role: Role,
     profile_base: Option<(String, Role)>,
@@ -84,7 +85,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(ctx: &egui::Context, runtime: Option<Arc<Runtime>>) -> Self {
-        let zh = install_font(ctx);
+        install_font(ctx);
         let mut visuals = egui::Visuals::light();
         visuals.override_text_color = Some(INK);
         visuals.selection.bg_fill = Color32::from_rgb(214, 229, 255);
@@ -93,13 +94,16 @@ impl Settings {
         ctx.style_mut(|style| {
             style.spacing.item_spacing = egui::vec2(10.0, 10.0);
             style.spacing.button_padding = egui::vec2(12.0, 7.0);
+            // Egui places earlier widgets before it knows later widgets are taller.
+            // Reserve the full control height before placing labels and status dots.
+            style.spacing.interact_size.y = 32.0;
             style
                 .text_styles
                 .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
         });
         Self {
             runtime,
-            zh,
+            language: Language::default(),
             name: String::new(),
             role: Role::Unselected,
             profile_base: None,
@@ -110,7 +114,7 @@ impl Settings {
     }
 
     fn t<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
-        if self.zh {
+        if self.language == Language::Chinese {
             zh
         } else {
             en
@@ -124,6 +128,7 @@ impl Settings {
             .map(|runtime| runtime.snapshot())
             .unwrap_or_default();
         if snapshot.ready {
+            self.language = snapshot.language;
             let current = (snapshot.name.clone(), snapshot.role);
             if self.profile_base.as_ref() != Some(&current) {
                 self.name.clone_from(&snapshot.name);
@@ -143,32 +148,36 @@ impl Settings {
             .frame(Frame::new().fill(RAIL).inner_margin(Margin::same(17)))
             .show(ctx, |ui| {
                 ui.add_space(9.0);
-                ui.horizontal(|ui| {
-                    let (_, rect) = ui.allocate_space(egui::vec2(27.0, 24.0));
-                    let paint = ui.painter();
-                    paint.rect_filled(
-                        egui::Rect::from_min_size(
-                            rect.min + egui::vec2(1.0, 4.0),
-                            egui::vec2(17.0, 12.0),
-                        ),
-                        2.0,
-                        Color32::from_rgb(129, 173, 255),
-                    );
-                    paint.rect_filled(
-                        egui::Rect::from_min_size(
-                            rect.min + egui::vec2(11.0, 12.0),
-                            egui::vec2(15.0, 10.0),
-                        ),
-                        2.0,
-                        Color32::WHITE,
-                    );
-                    ui.label(
-                        RichText::new("Mouse\nKeyboard")
-                            .size(15.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
-                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 36.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let (_, rect) = ui.allocate_space(egui::vec2(27.0, 24.0));
+                        let paint = ui.painter();
+                        paint.rect_filled(
+                            egui::Rect::from_min_size(
+                                rect.min + egui::vec2(1.0, 4.0),
+                                egui::vec2(17.0, 12.0),
+                            ),
+                            2.0,
+                            Color32::from_rgb(129, 173, 255),
+                        );
+                        paint.rect_filled(
+                            egui::Rect::from_min_size(
+                                rect.min + egui::vec2(11.0, 12.0),
+                                egui::vec2(15.0, 10.0),
+                            ),
+                            2.0,
+                            Color32::WHITE,
+                        );
+                        ui.label(
+                            RichText::new("Mouse\nKeyboard")
+                                .size(15.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                    },
+                );
                 ui.add_space(22.0);
                 for (target, label) in [
                     (Page::Devices, self.t("设备与连接", "Devices")),
@@ -198,23 +207,32 @@ impl Settings {
                     );
                 });
             });
-        egui::CentralPanel::default().frame(Frame::new().fill(PAPER))
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(PAPER))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    Frame::new().inner_margin(Margin::same(if cfg!(target_os = "macos") { 15 } else { 25 })).show(ui, |ui| {
-                        if let Some(error) = self.input_error.as_deref().or(snapshot.error.as_deref()) {
-                            let message = if self.zh { error } else {
-                                self.t("", "The operation could not be completed. Check the local network or restore the settings files as described in the README.")
-                            };
-                            ui.label(RichText::new(message).color(RED));
-                        }
-                        match page {
-                            Page::Devices => self.devices(ui, &snapshot, page),
-                            Page::Layout => self.layout(ui, &snapshot),
-                            Page::Preferences => self.preferences(ui, &snapshot),
-                        }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .inner_margin(Margin::same(if cfg!(target_os = "macos") {
+                                15
+                            } else {
+                                25
+                            }))
+                            .show(ui, |ui| {
+                                if let Some(error) =
+                                    self.input_error.as_deref().or(snapshot.error.as_deref())
+                                {
+                                    ui.label(RichText::new(self.error_message(error)).color(RED))
+                                        .on_hover_text(error);
+                                }
+                                match page {
+                                    Page::Devices => self.devices(ui, &snapshot, page),
+                                    Page::Layout => self.layout(ui, &snapshot),
+                                    Page::Preferences => self.preferences(ui, &snapshot),
+                                }
+                            });
                     });
-                });
             });
         quit
     }
@@ -226,7 +244,7 @@ impl Settings {
         snapshot: &Snapshot,
     ) -> bool {
         egui::TopBottomPanel::top("menu-header")
-            .exact_height(78.0)
+            .exact_height(84.0)
             .frame(Frame::new().fill(Color32::WHITE).inner_margin(Margin {
                 left: 15,
                 right: 15,
@@ -483,13 +501,7 @@ impl Settings {
                             if let Some(addr) = parse_address(&self.address) {
                                 self.send(Command::Pair(addr, None));
                             } else {
-                                self.input_error = Some(
-                                    self.t(
-                                        "请输入 IPv4 地址，可附带端口。",
-                                        "Enter an IPv4 address and optional port.",
-                                    )
-                                    .into(),
-                                );
+                                self.input_error = Some("请输入 IPv4 地址，可附带端口。".into());
                             }
                         }
                     });
@@ -569,14 +581,17 @@ impl Settings {
                         if *paused { MUTED } else { GREEN },
                     )
                 }
-                SharingState::Failed(error) => (error.clone(), RED),
+                SharingState::Failed(error) => (self.error_message(error).to_owned(), RED),
                 SharingState::Emergency => (
                     self.t("已用快捷键暂停", "Paused by shortcut").to_owned(),
                     MUTED,
                 ),
             };
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(description).strong().color(color));
+                let status = ui.label(RichText::new(description).strong().color(color));
+                if let SharingState::Failed(error) = &snapshot.sharing_state {
+                    status.on_hover_text(error);
+                }
                 let label = if snapshot.sharing_enabled {
                     self.t("暂停共享", "Pause sharing")
                 } else {
@@ -749,14 +764,18 @@ impl Settings {
                 remote_size,
             ),
         ] {
-            let title: String = title.chars().take(14).collect();
-            painter.text(
-                rect.center_top() + egui::vec2(0.0, 23.0),
-                egui::Align2::CENTER_CENTER,
-                title,
+            let mut title = egui::text::LayoutJob::simple(
+                title.to_owned(),
                 egui::FontId::proportional(14.0),
                 Color32::WHITE,
+                rect.width() - 16.0,
             );
+            title.wrap.max_rows = 1;
+            title.wrap.break_anywhere = true;
+            let galley = painter.layout_job(title);
+            let text_rect = egui::Align2::CENTER_CENTER
+                .anchor_size(rect.center_top() + egui::vec2(0.0, 23.0), galley.size());
+            painter.galley(text_rect.min, galley, Color32::WHITE);
             painter.text(
                 rect.center_bottom() - egui::vec2(0.0, 19.0),
                 egui::Align2::CENTER_CENTER,
@@ -786,6 +805,35 @@ impl Settings {
 
     fn preferences(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
         self.title(ui, "偏好设置", "Preferences");
+        section(ui, self.t("外观与语言", "Appearance and language"));
+        card(ui, |ui| {
+            ui.add_enabled_ui(snapshot.ready, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(self.t("界面语言", "Language")).strong());
+                    let mut language = self.language;
+                    egui::ComboBox::from_id_salt("interface-language")
+                        .selected_text(match language {
+                            Language::Chinese => "简体中文",
+                            Language::English => "English",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut language, Language::Chinese, "简体中文");
+                            ui.selectable_value(&mut language, Language::English, "English");
+                        });
+                    if language != self.language {
+                        self.send(Command::SaveLanguage(language));
+                    }
+                });
+                ui.label(
+                    RichText::new(self.t(
+                        "切换后立即生效，重启后保留。",
+                        "Changes apply immediately and are kept after restart.",
+                    ))
+                    .size(13.0)
+                    .color(MUTED),
+                );
+            });
+        });
         section(ui, self.t("本机资料", "This device"));
         card(ui, |ui| {
             ui.add_enabled_ui(snapshot.ready, |ui| {
@@ -807,6 +855,22 @@ impl Settings {
                 }
             });
         });
+    }
+
+    fn error_message<'a>(&self, error: &'a str) -> &'a str {
+        if self.language == Language::Chinese {
+            return error;
+        }
+        match error {
+            "请输入 IPv4 地址，可附带端口。" => "Enter an IPv4 address and optional port.",
+            "请输入本地 IPv4 地址及有效端口。" => "Enter a local IPv4 address and valid port.",
+            "设备名称须为 1–32 个字符。" => "Use a device name of 1–32 characters.",
+            "请先选择本机角色。" | "请先在偏好设置中选择设备角色。" => "Choose a device role in Preferences first.",
+            "请先配对目标设备。" => "Pair the target device first.",
+            "当前环境没有键鼠接口。" => "Input sharing is unavailable in this environment.",
+            "设备角色不匹配，请分别选择主控端和接收端。" => "Choose Controller on one device and Receiver on the other.",
+            _ => "The operation failed. Check permissions, the local network and settings. Hover for technical details.",
+        }
     }
 
     fn role_label(&self, role: Role) -> &'static str {
@@ -871,6 +935,119 @@ fn action(label: &str) -> egui::Button<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_text_and_action_share_the_same_vertical_center() {
+        let ctx = egui::Context::default();
+        let _settings = Settings::new(&ctx, None);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label("Sharing is off").rect;
+                    let button = primary(ui, "Start sharing").rect;
+                    assert!(
+                        (label.center().y - button.center().y).abs() < 1.0,
+                        "label {label:?}, button {button:?}"
+                    );
+                });
+            });
+        });
+    }
+
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], caption: &str) -> egui::Rect {
+        fn find(shape: &egui::Shape, caption: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == caption => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, caption)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, caption))
+            .unwrap_or_else(|| panic!("text not rendered: {caption}"))
+    }
+
+    #[test]
+    fn rendered_sharing_and_footer_text_are_centered_in_both_languages() {
+        for (language, status, action, footer, quit) in [
+            (
+                Language::Chinese,
+                "共享已关闭",
+                "开启共享",
+                "后台运行中",
+                "退出",
+            ),
+            (
+                Language::English,
+                "Sharing is off",
+                "Start sharing",
+                "Running in menu bar",
+                "Quit",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut settings = Settings::new(&ctx, None);
+            settings.language = language;
+            let snapshot = Snapshot {
+                ready: true,
+                role: Role::Server,
+                ..Snapshot::default()
+            };
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(460.0, 560.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    settings.menu_navigation(ctx, &mut Page::Devices, &snapshot);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        settings.sharing_controls(ui, &snapshot);
+                    });
+                },
+            );
+            for (a, b) in [(status, action), (footer, quit)] {
+                let a = text_rect(&output.shapes, a);
+                let b = text_rect(&output.shapes, b);
+                assert!(
+                    (a.center().y - b.center().y).abs() < 1.0,
+                    "{language:?}: {a:?} vs {b:?}"
+                );
+            }
+            let footer = text_rect(&output.shapes, footer);
+            assert!((footer.left() - 34.0).abs() < 1.0);
+            assert!(footer.bottom() <= 555.0);
+        }
+    }
+
+    #[test]
+    fn display_names_fit_inside_their_tiles() {
+        let ctx = egui::Context::default();
+        let settings = Settings::new(&ctx, None);
+        let name = "WWWWWWWWWWWWWW";
+        let mut max_width = 0.0;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(460.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    max_width = (ui.available_width() / 3.0).clamp(80.0, 146.0) - 16.0;
+                    settings.screen_map(ui, &Snapshot::default(), Some(name), &mut Edge::Right);
+                });
+            },
+        );
+        assert!(text_rect(&output.shapes, name).width() <= max_width + 1.0);
+    }
 
     #[test]
     fn unreadable_font_contents_are_rejected_before_egui_registration() {

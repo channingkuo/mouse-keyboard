@@ -39,9 +39,18 @@ fn create_host(
     let runtime = if start_runtime {
         let state = state.clone();
         let context = context.clone();
+        #[cfg(target_os = "windows")]
+        let runtime_proxy = event_loop.create_proxy();
         Some(Arc::new(mouse_keyboard_core::Runtime::start_with_input(
             Arc::new(mouse_keyboard_platform::NativeInput::new()),
             move || {
+                // Refresh native tray labels even before a settings window exists.
+                #[cfg(target_os = "windows")]
+                let _ = runtime_proxy.send_event(eframe::UserEvent::RequestRepaint {
+                    viewport_id: egui::ViewportId::ROOT,
+                    when: std::time::Instant::now(),
+                    cumulative_pass_nr: 0,
+                });
                 if state.lock().unwrap().visible {
                     if let Some(ctx) = context.lock().unwrap().as_ref() {
                         ctx.request_repaint();
@@ -150,6 +159,12 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
                 Ok(tray) => {
                     #[cfg(target_os = "macos")]
                     self.panel.borrow_mut().set_item(tray.status_item());
+                    #[cfg(target_os = "windows")]
+                    let mut tray = tray;
+                    #[cfg(target_os = "windows")]
+                    if let Some(runtime) = &self.runtime {
+                        tray.set_language(runtime.snapshot().language);
+                    }
                     self.tray = Some(tray);
                 }
                 Err(error) => {
@@ -167,6 +182,10 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: eframe::UserEvent) {
+        #[cfg(target_os = "windows")]
+        if let (Some(tray), Some(runtime)) = (&mut self.tray, &self.runtime) {
+            tray.set_language(runtime.snapshot().language);
+        }
         let commands = std::mem::take(&mut *self.commands.lock().unwrap());
         for command in commands {
             #[cfg(target_os = "macos")]

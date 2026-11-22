@@ -14,7 +14,7 @@ pub use runtime::{Command, Pairing, Runtime, Snapshot};
 pub use sharing::SharingState;
 pub use uuid::Uuid;
 pub const PAIRING_PORT: u16 = pairing::PORT;
-pub use store::{Peer, Role};
+pub use store::{Language, Peer, Role};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

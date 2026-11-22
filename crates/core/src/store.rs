@@ -22,6 +22,13 @@ pub enum Role {
     Client,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    Chinese,
+    English,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
     pub id: Uuid,
@@ -35,6 +42,8 @@ pub struct Config {
     schema: u32,
     pub name: String,
     pub role: Role,
+    #[serde(default)]
+    pub language: Language,
     pub peers: Vec<Peer>,
     #[serde(default = "default_discovery_port")]
     pub discovery_port: u16,
@@ -52,6 +61,7 @@ impl Config {
             schema: SCHEMA,
             name,
             role: Role::Unselected,
+            language: Language::default(),
             peers: Vec::new(),
             discovery_port: default_discovery_port(),
             pairing_port: default_pairing_port(),
@@ -279,6 +289,23 @@ mod tests {
         assert_eq!(config.name, "Studio");
         assert_eq!(reloaded.id, identity.id);
         assert_eq!(reloaded.cert(), identity.cert());
+    }
+
+    #[test]
+    fn language_defaults_for_existing_configs_and_survives_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let (config, identity) = store.load("Studio".into()).unwrap();
+        let mut legacy = serde_json::to_value(&config).unwrap();
+        legacy.as_object_mut().unwrap().remove("language");
+        write(&dir.path().join("config.json"), &legacy).unwrap();
+        let (mut config, _) = store.load("Other".into()).unwrap();
+        assert_eq!(config.language, Language::Chinese);
+        config.language = Language::English;
+        store.save(&config).unwrap();
+        let (config, reloaded) = store.load("Other".into()).unwrap();
+        assert_eq!(config.language, Language::English);
+        assert_eq!(reloaded.id, identity.id);
     }
 
     #[test]

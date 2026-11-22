@@ -20,7 +20,7 @@ use crate::{
     pairing::{self, Invitation, Target},
     sharing::{Desired, Focus, Sharing, SharingState},
     store::{fingerprint, valid_name, Config, Identity, Store},
-    Peer, Result, Role,
+    Language, Peer, Result, Role,
 };
 
 pub enum Command {
@@ -33,6 +33,7 @@ pub enum Command {
     Remove(Uuid),
     ToggleSharing,
     SaveLayout(Layout),
+    SaveLanguage(Language),
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -56,6 +57,7 @@ pub struct Snapshot {
     pub ready: bool,
     pub name: String,
     pub role: Role,
+    pub language: Language,
     pub port: u16,
     pub discovery_port: u16,
     pub addresses: Vec<Ipv4Addr>,
@@ -291,6 +293,7 @@ impl Worker {
             ready: true,
             name: self.config.name.clone(),
             role: self.config.role,
+            language: self.config.language,
             port: self.port,
             discovery_port: self.discovery_port,
             addresses: self.addresses.clone(),
@@ -556,6 +559,11 @@ impl Worker {
                 self.commit(config)?;
                 self.sharing_enabled = enabled;
             }
+            Command::SaveLanguage(language) => {
+                let mut config = self.config.clone();
+                config.language = language;
+                self.commit(config)?;
+            }
             Command::Scan => self.scan().await?,
             Command::Arm => {
                 self.ensure_pairable()?;
@@ -713,6 +721,28 @@ mod tests {
             unreachable!()
         };
         (token, code)
+    }
+
+    #[test]
+    fn language_command_persists_without_cancelling_pairing_or_changing_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(&dir);
+        set_role(&runtime, "Studio", Role::Server);
+        runtime.send(Command::Arm).unwrap();
+        wait(&runtime, |s| s.pairing == Pairing::Listening);
+        runtime
+            .send(Command::SaveLanguage(Language::English))
+            .unwrap();
+        let state = wait(&runtime, |s| s.language == Language::English);
+        assert_eq!(state.name, "Studio");
+        assert_eq!(state.role, Role::Server);
+        assert!(state.pairing == Pairing::Listening);
+        assert!(state.error.is_none());
+        drop(runtime);
+        let runtime = start(&dir);
+        let state = wait(&runtime, |s| s.ready);
+        assert_eq!(state.language, Language::English);
+        assert_eq!(state.name, "Studio");
     }
 
     #[test]

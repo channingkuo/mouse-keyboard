@@ -8,6 +8,8 @@
 
 M3 已接入已配对设备间的键鼠共享。两端分别选主控端与接收端，设置共享边，两端各自开启共享，再从主控端推过对应边。首轮支持两台设备各一个主屏和单条活动控制会话。剪贴板同步将在 M4 接入。
 
+偏好设置提供“简体中文 / English”语言选择，切换立即生效并在重启后保留；Windows 托盘菜单同步切换。
+
 ## 文档
 
 - [文档索引](docs/README.md)
@@ -16,6 +18,7 @@ M3 已接入已配对设备间的键鼠共享。两端分别选主控端与接�
 - [已批准 Spec](docs/superpowers/specs/2026-11-22-mouse-keyboard-design.md)
 - [M3 输入与屏幕审计](docs/upstream/003-M3输入与屏幕审计.md)
 - [M3 实施计划](docs/superpowers/plans/2026-11-22-m3-input-sharing.md)
+- [界面对齐与语言验证](docs/maintenance/005-界面对齐与语言验证.md)
 - [M3 使用与验证](docs/maintenance/004-M3使用与验证.md)
 - [M2 实施计划](docs/superpowers/plans/2026-11-22-m2-identity-discovery-pairing.md)
 - [M2 验证、配对流程与数据恢复](docs/maintenance/003-M2验证与数据恢复.md)

@@ -18,6 +18,8 @@ pub type Commands = Arc<Mutex<Vec<Command>>>;
 #[cfg(target_os = "windows")]
 pub struct Tray {
     _icon: TrayIcon,
+    language: Option<mouse_keyboard_core::Language>,
+    labels: Vec<(MenuItem, &'static str, &'static str)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -66,7 +68,40 @@ impl Tray {
                 queue(&commands, &proxy, *command);
             }
         }));
-        Ok(Self { _icon: icon })
+        Ok(Self {
+            _icon: icon,
+            language: None,
+            labels: vec![
+                (status, "局域网设备管理", "LAN devices"),
+                (
+                    server,
+                    "主控端与接收端可在偏好设置切换",
+                    "Choose Controller or Receiver in Preferences",
+                ),
+                (
+                    sharing,
+                    "开始或暂停键鼠共享",
+                    "Start or pause input sharing",
+                ),
+                (devices, "设备与连接…", "Devices…"),
+                (layout, "屏幕排列…", "Displays…"),
+                (preferences, "偏好设置…", "Preferences…"),
+                (quit, "退出", "Quit"),
+            ],
+        })
+    }
+    pub fn set_language(&mut self, language: mouse_keyboard_core::Language) {
+        if self.language == Some(language) {
+            return;
+        }
+        for (item, zh, en) in &self.labels {
+            item.set_text(if language == mouse_keyboard_core::Language::Chinese {
+                zh
+            } else {
+                en
+            });
+        }
+        self.language = Some(language);
     }
 }
 
