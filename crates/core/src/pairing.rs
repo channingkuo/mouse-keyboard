@@ -204,8 +204,10 @@ async fn exchange(
         .export_keying_material(&mut key, b"EXPORTER-mouse-keyboard-pair-v1", b"")
         .map_err(|_| "无法生成配对校验码。")?;
     let code = key
-        .chunks_exact(2)
-        .map(|pair| format!("{:02X}{:02X}", pair[0], pair[1]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[left, right]| format!("{left:02X}{right:02X}"))
         .collect::<Vec<_>>()
         .join(" ");
 
