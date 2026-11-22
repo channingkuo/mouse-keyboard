@@ -1,10 +1,10 @@
 # Third-party notices
 
-## MyKVM reference and future imports
+## MyKVM source and adaptations
 
 Reference: https://github.com/XxMinor/mykvm/tree/20e00a87615f049291b8821aafbedd7fe67e6e25
 
-No upstream product code has been imported at M0. The original license is preserved below as the baseline for subsequent imports; this notice does not imply completed migration.
+M2 adapts identity creation and TLS signature verification from src-tauri/src/quic_transport.rs, and UDP discovery source addressing from src-tauri/src/lib.rs. The code is adapted for independent configuration, enrollment, and runtime.
 
 MIT License
 
