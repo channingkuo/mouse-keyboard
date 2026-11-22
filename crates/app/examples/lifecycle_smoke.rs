@@ -4,6 +4,9 @@
 
 #[path = "../src/lifecycle.rs"]
 mod lifecycle;
+#[cfg(target_os = "macos")]
+#[path = "../src/menu_panel.rs"]
+mod menu_panel;
 #[path = "../src/tray.rs"]
 mod tray;
 #[path = "../src/ui.rs"]

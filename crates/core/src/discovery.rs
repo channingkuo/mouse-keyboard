@@ -33,6 +33,8 @@ pub(crate) struct Packet {
     pub device: Device,
     pub port: u16,
     pub query: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +43,7 @@ pub struct Candidate {
     pub name: String,
     pub role: Role,
     pub address: SocketAddrV4,
+    pub input_port: Option<u16>,
 }
 
 pub(crate) struct Seen {
@@ -53,12 +56,13 @@ pub(crate) fn local_ip(ip: Ipv4Addr) -> bool {
 }
 
 impl Packet {
-    pub fn encode(device: Device, port: u16, query: bool) -> Vec<u8> {
+    pub fn encode(device: Device, port: u16, input_port: Option<u16>, query: bool) -> Vec<u8> {
         serde_json::to_vec(&Self {
             protocol: PROTOCOL.into(),
             device,
             port,
             query,
+            input_port,
         })
         .expect("serializable packet")
     }
@@ -84,6 +88,7 @@ impl Packet {
             name: packet.device.name.clone(),
             role: packet.device.role,
             address: SocketAddrV4::new(*source.ip(), packet.port),
+            input_port: packet.input_port.filter(|port| *port >= 1024),
         };
         Some((packet, candidate))
     }
@@ -100,7 +105,7 @@ mod tests {
             name: "Studio".into(),
             role: Role::Client,
         };
-        let bytes = Packet::encode(device.clone(), 47834, true);
+        let bytes = Packet::encode(device.clone(), 47834, None, true);
         let source = "192.168.2.21:47833".parse().unwrap();
         let (_, peer) = Packet::parse(&bytes, source, Uuid::new_v4()).unwrap();
         assert_eq!(peer.address.to_string(), "192.168.2.21:47834");

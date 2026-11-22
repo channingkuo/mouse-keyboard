@@ -4,7 +4,9 @@ use std::{
 };
 
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Ui};
-use mouse_keyboard_core::{Command, Pairing, Peer, Role, Runtime, Snapshot, PAIRING_PORT};
+use mouse_keyboard_core::{
+    input::Edge, Command, Pairing, Peer, Role, Runtime, SharingState, Snapshot, PAIRING_PORT,
+};
 
 use crate::lifecycle::Page;
 
@@ -115,7 +117,7 @@ impl Settings {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, page: &mut Page) {
+    pub fn show(&mut self, ctx: &egui::Context, page: &mut Page) -> bool {
         let snapshot = self
             .runtime
             .as_ref()
@@ -129,6 +131,12 @@ impl Settings {
                 self.profile_base = Some(current);
             }
         }
+        let quit = if cfg!(target_os = "macos") {
+            self.menu_navigation(ctx, page, &snapshot)
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
         egui::SidePanel::left("settings-navigation")
             .exact_width(174.0)
             .resizable(false)
@@ -193,7 +201,7 @@ impl Settings {
         egui::CentralPanel::default().frame(Frame::new().fill(PAPER))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    Frame::new().inner_margin(Margin::same(25)).show(ui, |ui| {
+                    Frame::new().inner_margin(Margin::same(if cfg!(target_os = "macos") { 15 } else { 25 })).show(ui, |ui| {
                         if let Some(error) = self.input_error.as_deref().or(snapshot.error.as_deref()) {
                             let message = if self.zh { error } else {
                                 self.t("", "The operation could not be completed. Check the local network or restore the settings files as described in the README.")
@@ -202,21 +210,112 @@ impl Settings {
                         }
                         match page {
                             Page::Devices => self.devices(ui, &snapshot, page),
-                            Page::Layout => {
-                                self.title(ui, "屏幕排列", "Displays");
-                                card(ui, |ui| {
-                                    ui.label(self.t("接入键鼠共享后，可在这里排列本机和远端屏幕。", "Arrange local and remote displays when input sharing becomes available."));
-                                });
-                            }
+                            Page::Layout => self.layout(ui, &snapshot),
                             Page::Preferences => self.preferences(ui, &snapshot),
                         }
                     });
                 });
             });
+        quit
+    }
+
+    fn menu_navigation(
+        &mut self,
+        ctx: &egui::Context,
+        page: &mut Page,
+        snapshot: &Snapshot,
+    ) -> bool {
+        egui::TopBottomPanel::top("menu-header")
+            .exact_height(78.0)
+            .frame(Frame::new().fill(Color32::WHITE).inner_margin(Margin {
+                left: 15,
+                right: 15,
+                top: 11,
+                bottom: 8,
+            }))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Mouse Keyboard")
+                        .size(16.0)
+                        .strong()
+                        .color(INK),
+                );
+                ui.horizontal(|ui| {
+                    for (target, name) in [
+                        (Page::Devices, self.t("设备", "Devices")),
+                        (Page::Layout, self.t("排列", "Displays")),
+                        (Page::Preferences, self.t("偏好", "Preferences")),
+                    ] {
+                        let selected = *page == target;
+                        let label = RichText::new(name).color(if selected { BLUE } else { MUTED });
+                        let fill = if selected {
+                            Color32::from_rgb(228, 236, 253)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(label)
+                                    .fill(fill)
+                                    .min_size(egui::vec2(72.0, 29.0))
+                                    .corner_radius(6),
+                            )
+                            .clicked()
+                        {
+                            *page = target;
+                            self.input_error = None;
+                        }
+                    }
+                });
+            });
+        egui::TopBottomPanel::bottom("menu-footer")
+            .exact_height(42.0)
+            .frame(Frame::new().fill(Color32::WHITE).inner_margin(Margin {
+                left: 15,
+                right: 15,
+                top: 5,
+                bottom: 5,
+            }))
+            .show(ctx, |ui| {
+                let mut quit = false;
+                ui.horizontal(|ui| {
+                    let (_, rect) = ui.allocate_space(egui::vec2(9.0, 12.0));
+                    let available = matches!(
+                        snapshot.sharing_state,
+                        SharingState::Connected { .. } | SharingState::Listening
+                    );
+                    ui.painter().circle_filled(
+                        rect.center(),
+                        3.5,
+                        if available { GREEN } else { MUTED },
+                    );
+                    let text = if available {
+                        self.t("共享已就绪", "Sharing ready")
+                    } else if snapshot.sharing_enabled {
+                        self.t("等待设备", "Waiting for device")
+                    } else {
+                        self.t("后台运行中", "Running in menu bar")
+                    };
+                    ui.label(RichText::new(text).size(12.0).color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        quit = ui.button(self.t("退出", "Quit")).clicked();
+                    });
+                });
+                quit
+            })
+            .inner
     }
 
     fn title(&self, ui: &mut Ui, zh: &str, en: &str) {
-        ui.label(RichText::new(self.t(zh, en)).size(30.0).strong());
+        ui.label(
+            RichText::new(self.t(zh, en))
+                .size(if cfg!(target_os = "macos") {
+                    23.0
+                } else {
+                    30.0
+                })
+                .strong(),
+        );
         ui.add_space(4.0);
     }
 
@@ -258,13 +357,16 @@ impl Settings {
             }
             ui.label(
                 RichText::new(self.t(
-                    "已配对设备将在键鼠共享接入后可用。",
-                    "Paired devices will be available when input sharing is added.",
+                    "从「排列」选择目标设备和共享方向。",
+                    "Choose a target and shared edge in Displays.",
                 ))
                 .size(13.0)
                 .color(MUTED),
             );
         });
+        if snapshot.ready && snapshot.role != Role::Unselected {
+            self.sharing_controls(ui, snapshot);
+        }
         ui.add_space(5.0);
 
         if snapshot.ready && snapshot.role == Role::Unselected {
@@ -439,6 +541,249 @@ impl Settings {
         });
     }
 
+    fn sharing_controls(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        card(ui, |ui| {
+            let (description, color) = match &snapshot.sharing_state {
+                SharingState::Off => (self.t("共享已关闭", "Sharing is off").to_owned(), MUTED),
+                SharingState::Starting => {
+                    (self.t("正在准备共享", "Starting sharing").to_owned(), MUTED)
+                }
+                SharingState::AwaitingPeer => (
+                    self.t("等待已配对设备开启共享", "Waiting for a paired device")
+                        .to_owned(),
+                    MUTED,
+                ),
+                SharingState::Listening => (
+                    self.t("正在等待主控端", "Waiting for controller")
+                        .to_owned(),
+                    BLUE,
+                ),
+                SharingState::Connected { peer, paused, .. } => {
+                    let label = if *paused {
+                        self.t("配置中，输入已暂停", "Input paused for settings")
+                    } else {
+                        self.t("已连接", "Connected")
+                    };
+                    (
+                        format!("{label}  ·  {peer}"),
+                        if *paused { MUTED } else { GREEN },
+                    )
+                }
+                SharingState::Failed(error) => (error.clone(), RED),
+                SharingState::Emergency => (
+                    self.t("已用快捷键暂停", "Paused by shortcut").to_owned(),
+                    MUTED,
+                ),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(description).strong().color(color));
+                let label = if snapshot.sharing_enabled {
+                    self.t("暂停共享", "Pause sharing")
+                } else {
+                    self.t("开启共享", "Start sharing")
+                };
+                if ui
+                    .add_enabled(
+                        snapshot.ready && snapshot.role != Role::Unselected,
+                        action(label),
+                    )
+                    .clicked()
+                {
+                    self.send(Command::ToggleSharing);
+                }
+            });
+            ui.label(
+                RichText::new(self.t(
+                    "两端均需开启共享。主控端可用 Ctrl + Alt + Esc 立即暂停。",
+                    "Enable sharing on both devices. Ctrl + Alt + Esc pauses the controller.",
+                ))
+                .size(13.0)
+                .color(MUTED),
+            );
+        });
+    }
+
+    fn layout(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
+        self.title(ui, "屏幕排列", "Displays");
+        if snapshot.peers.is_empty() {
+            card(ui, |ui| {
+                self.screen_map(ui, snapshot, None, &mut Edge::Right);
+                ui.label(self.t(
+                    "先在「设备与连接」配对另一台设备。",
+                    "Pair another device in Devices to arrange displays.",
+                ));
+            });
+            return;
+        }
+        self.sharing_controls(ui, snapshot);
+        ui.add_space(6.0);
+        let mut layout = snapshot.layout;
+        let mut changed = false;
+        let selected = snapshot
+            .peers
+            .iter()
+            .find(|peer| Some(peer.id) == layout.target)
+            .or_else(|| snapshot.peers.first().filter(|_| snapshot.peers.len() == 1));
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let label = if snapshot.role == Role::Client {
+                    self.t("授权主控", "Controller")
+                } else {
+                    self.t("目标设备", "Target device")
+                };
+                ui.label(RichText::new(label).strong());
+                let previous = layout.target;
+                egui::ComboBox::from_id_salt("shared-device")
+                    .selected_text(selected.map_or(
+                        self.t("选择已配对设备", "Select a paired device"),
+                        |peer| &peer.name,
+                    ))
+                    .show_ui(ui, |ui| {
+                        for peer in &snapshot.peers {
+                            ui.selectable_value(&mut layout.target, Some(peer.id), &peer.name);
+                        }
+                    });
+                changed |= previous != layout.target;
+            });
+            if snapshot.role != Role::Client {
+                let before = layout.edge;
+                let selected = snapshot
+                    .peers
+                    .iter()
+                    .find(|peer| Some(peer.id) == layout.target)
+                    .or(selected);
+                if let Some(peer) = selected {
+                    self.screen_map(ui, snapshot, Some(&peer.name), &mut layout.edge);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (edge, caption) in [
+                        (Edge::Left, self.t("左侧", "Left")),
+                        (Edge::Right, self.t("右侧", "Right")),
+                        (Edge::Top, self.t("上方", "Top")),
+                        (Edge::Bottom, self.t("下方", "Bottom")),
+                    ] {
+                        ui.selectable_value(&mut layout.edge, edge, caption);
+                    }
+                });
+                ui.label(RichText::new(self.t("拖动目标屏幕或选择方向。将指针推过蓝色边即可切换。", "Drag the target display or select a side. Move the pointer through the blue edge to switch.")).size(13.0).color(MUTED));
+                changed |= before != layout.edge;
+            } else {
+                ui.label(RichText::new(self.t("切换方向由主控端设置。本机只接受选定主控端的输入。", "The controller chooses the shared edge. This device accepts input from one selected controller.")).color(MUTED));
+            }
+        });
+        if changed {
+            self.send(Command::SaveLayout(layout));
+        }
+    }
+
+    fn screen_map(
+        &self,
+        ui: &mut Ui,
+        snapshot: &Snapshot,
+        remote_name: Option<&str>,
+        edge: &mut Edge,
+    ) {
+        let (id, canvas) = ui.allocate_space(egui::vec2(ui.available_width(), 195.0));
+        let painter = ui.painter();
+        painter.rect_filled(canvas, 8, PAPER);
+        let center = canvas.center();
+        let tile = egui::vec2((canvas.width() / 3.0).clamp(80.0, 146.0), 64.0);
+        let local = egui::Rect::from_center_size(center, tile);
+        let shift = match *edge {
+            Edge::Left => egui::vec2(-tile.x - 10.0, 0.0),
+            Edge::Right => egui::vec2(tile.x + 10.0, 0.0),
+            Edge::Top => egui::vec2(0.0, -tile.y - 10.0),
+            Edge::Bottom => egui::vec2(0.0, tile.y + 10.0),
+        };
+        // Center both tiles as a group so vertical arrangements fit the panel.
+        let local = local.translate(-shift * 0.5);
+        let remote = local.translate(shift);
+        let response = ui.interact(
+            remote,
+            id.with("remote-display"),
+            if remote_name.is_some() {
+                egui::Sense::drag()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        let fill = if remote_name.is_none() {
+            MUTED
+        } else if response.dragged() {
+            Color32::from_rgb(27, 69, 167)
+        } else {
+            BLUE
+        };
+        painter.rect_filled(local, 7, RAIL);
+        let remote = if response.dragged() {
+            let center = remote.center() + response.drag_delta();
+            let center = center.clamp(canvas.min + tile * 0.5, canvas.max - tile * 0.5);
+            egui::Rect::from_center_size(center, tile)
+        } else {
+            remote
+        };
+        painter.rect_filled(remote, 7, fill);
+        painter.line_segment(
+            [
+                local.center() + shift * 0.44,
+                remote.center() - shift * 0.44,
+            ],
+            egui::Stroke::new(3.0_f32, BLUE),
+        );
+        let geometry = snapshot
+            .screen
+            .as_ref()
+            .map(|s| format!("{} × {}", s.size.width, s.size.height));
+        let remote_size = match snapshot.sharing_state {
+            SharingState::Connected {
+                remote_size: Some(size),
+                ..
+            } => Some(format!("{} × {}", size.width, size.height)),
+            _ => None,
+        };
+        for (rect, title, size) in [
+            (local, self.t("本机主屏", "Local primary"), geometry),
+            (
+                remote,
+                remote_name.unwrap_or(self.t("待配对", "Not paired")),
+                remote_size,
+            ),
+        ] {
+            let title: String = title.chars().take(14).collect();
+            painter.text(
+                rect.center_top() + egui::vec2(0.0, 23.0),
+                egui::Align2::CENTER_CENTER,
+                title,
+                egui::FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+            painter.text(
+                rect.center_bottom() - egui::vec2(0.0, 19.0),
+                egui::Align2::CENTER_CENTER,
+                size.as_deref().unwrap_or("–"),
+                egui::FontId::proportional(12.0),
+                Color32::from_rgb(216, 229, 255),
+            );
+        }
+        if let Some(pointer) = ui
+            .input(|input| input.pointer.latest_pos())
+            .filter(|_| response.drag_stopped())
+        {
+            let delta = pointer - local.center();
+            *edge = if delta.x.abs() / tile.x > delta.y.abs() / tile.y {
+                if delta.x < 0.0 {
+                    Edge::Left
+                } else {
+                    Edge::Right
+                }
+            } else if delta.y < 0.0 {
+                Edge::Top
+            } else {
+                Edge::Bottom
+            };
+        }
+    }
+
     fn preferences(&mut self, ui: &mut Ui, snapshot: &Snapshot) {
         self.title(ui, "偏好设置", "Preferences");
         section(ui, self.t("本机资料", "This device"));
@@ -513,12 +858,14 @@ fn section(ui: &mut Ui, title: &str) {
 }
 
 fn primary(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).color(Color32::WHITE))
-            .fill(BLUE)
-            .min_size(egui::vec2(84.0, 32.0))
-            .corner_radius(6),
-    )
+    ui.add(action(label))
+}
+
+fn action(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).color(Color32::WHITE))
+        .fill(BLUE)
+        .min_size(egui::vec2(84.0, 32.0))
+        .corner_radius(6)
 }
 
 #[cfg(test)]

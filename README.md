@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-M2 已接通后台局域网发现和配对。托盘无窗启动，配置窗口提供设备列表、IPv4 手动添加、本机资料和双端校验码确认。关闭配置窗口后继续发现。键鼠共享、屏幕排列和剪贴板同步将在后续阶段接入。
+M3 已接入已配对设备间的键鼠共享。两端分别选主控端与接收端，设置共享边，两端各自开启共享，再从主控端推过对应边。首轮支持两台设备各一个主屏和单条活动控制会话。剪贴板同步将在 M4 接入。
 
 ## 文档
 
@@ -14,6 +14,9 @@ M2 已接通后台局域网发现和配对。托盘无窗启动，配置窗口�
 - [需求 001](docs/requirements/001-精简版键鼠共享.md)
 - [技术方案 001](docs/architecture/001-托盘与egui技术方案.md)
 - [已批准 Spec](docs/superpowers/specs/2026-11-22-mouse-keyboard-design.md)
+- [M3 输入与屏幕审计](docs/upstream/003-M3输入与屏幕审计.md)
+- [M3 实施计划](docs/superpowers/plans/2026-11-22-m3-input-sharing.md)
+- [M3 使用与验证](docs/maintenance/004-M3使用与验证.md)
 - [M2 实施计划](docs/superpowers/plans/2026-11-22-m2-identity-discovery-pairing.md)
 - [M2 验证、配对流程与数据恢复](docs/maintenance/003-M2验证与数据恢复.md)
 - [M1 实施计划](docs/superpowers/plans/2026-11-22-m1-tray-egui.md)
@@ -40,7 +43,7 @@ cargo test --workspace --locked
 cargo build --workspace --release --locked
 ```
 
-`cargo run -p mouse-keyboard --release --locked` 无窗启动；从菜单栏/系统托盘打开配置页或退出。macOS 使用 accessory，不占 Dock；Windows 构建不创建控制台。三项配置入口复用同一窗口，关闭仅隐藏。
+`cargo run -p mouse-keyboard --release --locked` 无窗启动；从菜单栏/系统托盘打开配置页或退出。macOS 使用 accessory，点菜单栏图标展开或收起设置面板，按 Escape 或切到其他应用也会收起。Windows 从系统托盘打开设置窗。收起或关闭设置后后台继续运行。
 
 可在交互式桌面手动运行原生生命周期 smoke：
 

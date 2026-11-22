@@ -25,3 +25,4 @@ magick -size 128x128 xc:none -draw "
  roundrectangle 10,29 72,72 7,7 line 31,81 55,81
  fill black roundrectangle 55,52 118,96 7,7 line 76,105 98,105
 " -resize 32x32 -depth 8 rgba:assets/tray-template.rgba
+magick -size 32x32 -depth 8 rgba:assets/tray-template.rgba -strip assets/tray-template.png

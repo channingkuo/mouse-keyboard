@@ -13,3 +13,6 @@
 | 003 | [M2 实施计划](superpowers/plans/2026-11-22-m2-identity-discovery-pairing.md) | 本轮交付 | 2026-11-22 |
 | 002 | [M2 上游审计](upstream/002-M2上游审计.md) | 已审计 | 2026-11-22 |
 | 003 | [M2 验证与数据恢复](maintenance/003-M2验证与数据恢复.md) | 本轮交付 | 2026-11-22 |
+| 003 | [M3 输入与屏幕审计](upstream/003-M3输入与屏幕审计.md) | 已审计 | 2026-11-22 |
+| 004 | [M3 键鼠共享计划](superpowers/plans/2026-11-22-m3-input-sharing.md) | 本轮交付 | 2026-11-22 |
+| 004 | [M3 使用与验证](maintenance/004-M3使用与验证.md) | 本轮交付 | 2026-11-22 |

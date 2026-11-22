@@ -2,6 +2,8 @@
 
 mod desktop;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+mod menu_panel;
 mod tray;
 mod ui;
 mod window;

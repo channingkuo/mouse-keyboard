@@ -4,7 +4,7 @@
 
 Reference: https://github.com/XxMinor/mykvm/tree/20e00a87615f049291b8821aafbedd7fe67e6e25
 
-M2 adapts identity creation and TLS signature verification from src-tauri/src/quic_transport.rs, and UDP discovery source addressing from src-tauri/src/lib.rs. The code is adapted for independent configuration, enrollment, and runtime.
+M2 adapts identity creation and TLS signature verification from src-tauri/src/quic_transport.rs, and UDP discovery source addressing from src-tauri/src/lib.rs. M3 also adapts desktop event capture, virtual-key mapping, and screen-edge projection from src-tauri/src/input.rs, native Windows hooks from src-tauri/src/windows_keyboard_capture.rs, and SendInput techniques from src-tauri/src/windows_input.rs. The code is adapted for independent configuration, enrollment, and runtime.
 
 MIT License
 

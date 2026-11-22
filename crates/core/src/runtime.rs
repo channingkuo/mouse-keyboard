@@ -9,14 +9,16 @@ use std::{
 
 use tokio::{
     net::UdpSocket,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch, Notify},
     task::JoinSet,
 };
 use uuid::Uuid;
 
 use crate::{
     discovery::{self, local_ip, Candidate, Device, Packet, Seen},
+    input::{InputPlatform, Layout, Screen},
     pairing::{self, Invitation, Target},
+    sharing::{Desired, Focus, Sharing, SharingState},
     store::{fingerprint, valid_name, Config, Identity, Store},
     Peer, Result, Role,
 };
@@ -29,6 +31,8 @@ pub enum Command {
     Decide { token: u64, approve: bool },
     Cancel,
     Remove(Uuid),
+    ToggleSharing,
+    SaveLayout(Layout),
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -58,6 +62,10 @@ pub struct Snapshot {
     pub candidates: Vec<Candidate>,
     pub peers: Vec<Peer>,
     pub pairing: Pairing,
+    pub layout: Layout,
+    pub sharing_enabled: bool,
+    pub sharing_state: SharingState,
+    pub screen: Option<Screen>,
     pub error: Option<String>,
 }
 
@@ -67,6 +75,7 @@ pub struct Runtime {
     commands: mpsc::Sender<Command>,
     state: Shared,
     stop: Option<oneshot::Sender<()>>,
+    focus: watch::Sender<Focus>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -74,17 +83,39 @@ impl Runtime {
     pub fn start(wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
         let path =
             directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("mouse-keyboard"));
-        Self::spawn(path, Ipv4Addr::UNSPECIFIED, None, wake)
+        Self::spawn(path, Ipv4Addr::UNSPECIFIED, None, None, wake)
+    }
+
+    pub fn start_with_input(
+        platform: Arc<dyn InputPlatform>,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let path =
+            directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("mouse-keyboard"));
+        Self::spawn(path, Ipv4Addr::UNSPECIFIED, None, Some(platform), wake)
+    }
+
+    pub fn set_configuration_focused(&self, focused: bool) {
+        self.focus.send_if_modified(|current| {
+            if current.active == focused {
+                return false;
+            }
+            current.active = focused;
+            current.revision = current.revision.wrapping_add(1);
+            true
+        });
     }
 
     fn spawn(
         path: Option<PathBuf>,
         ip: Ipv4Addr,
         ports: Option<(u16, u16)>,
+        platform: Option<Arc<dyn InputPlatform>>,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
         let (commands, rx) = mpsc::channel(16);
         let (stop, shutdown) = oneshot::channel();
+        let (focus, focus_rx) = watch::channel(Focus::default());
         let state = Arc::new(RwLock::new(Snapshot::default()));
         let shared = state.clone();
         let worker = thread::Builder::new()
@@ -104,8 +135,20 @@ impl Runtime {
                         .enable_all()
                         .build()?
                         .block_on(async {
+                            let identity = Arc::new(identity);
+                            let sharing = platform
+                                .map(|platform| {
+                                    Sharing::start(
+                                        platform,
+                                        identity.clone(),
+                                        SocketAddrV4::new(ip, config.input_port),
+                                        focus_rx,
+                                    )
+                                })
+                                .transpose()?;
                             let mut state =
-                                Worker::new(store, config, identity, ip, udp, quic).await?;
+                                Worker::new(store, config, &identity, (ip, udp, quic), sharing)
+                                    .await?;
                             state.run(rx, shutdown, &shared, &wake).await
                         })
                 })();
@@ -124,6 +167,7 @@ impl Runtime {
             commands,
             state,
             stop: Some(stop),
+            focus,
             worker: Some(worker),
         })
     }
@@ -177,6 +221,9 @@ struct Worker {
     invitation: Option<oneshot::Sender<bool>>,
     token: u64,
     armed_until: Option<Instant>,
+    sharing: Option<Sharing>,
+    sharing_enabled: bool,
+    active_target: Option<(Peer, SocketAddrV4)>,
     pairing: Pairing,
     error: Option<String>,
 }
@@ -185,16 +232,16 @@ impl Worker {
     async fn new(
         store: Store,
         config: Config,
-        identity: Identity,
-        ip: Ipv4Addr,
-        udp: u16,
-        quic: u16,
+        identity: &Identity,
+        ports: (Ipv4Addr, u16, u16),
+        sharing: Option<Sharing>,
     ) -> Result<Self> {
+        let (ip, udp, quic) = ports;
         let socket = UdpSocket::bind(SocketAddrV4::new(ip, udp))
             .await
             .map_err(|e| format!("无法监听局域网发现端口 {udp}。({e})"))?;
         socket.set_broadcast(true)?;
-        let endpoint = pairing::endpoint(&identity, SocketAddrV4::new(ip, quic))
+        let endpoint = pairing::endpoint(identity, SocketAddrV4::new(ip, quic))
             .map_err(|e| format!("无法启动配对服务（端口 {quic}）。({e})"))?;
         let port = endpoint.local_addr()?.port();
         Ok(Self {
@@ -212,6 +259,9 @@ impl Worker {
             invitation: None,
             token: 0,
             armed_until: None,
+            sharing,
+            sharing_enabled: false,
+            active_target: None,
             pairing: Pairing::Idle,
             error: None,
         })
@@ -232,6 +282,11 @@ impl Worker {
             .map(|seen| seen.candidate.clone())
             .collect();
         candidates.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        let report = self
+            .sharing
+            .as_ref()
+            .map(Sharing::report)
+            .unwrap_or_default();
         Snapshot {
             ready: true,
             name: self.config.name.clone(),
@@ -242,6 +297,10 @@ impl Worker {
             candidates,
             peers: self.config.peers.clone(),
             pairing: self.pairing.clone(),
+            layout: self.config.layout,
+            sharing_enabled: self.sharing_enabled,
+            sharing_state: report.state,
+            screen: report.screen,
             error: self.error.clone(),
         }
     }
@@ -259,10 +318,23 @@ impl Worker {
         let mut next_scan = Instant::now();
         let mut bytes = [0; discovery::LIMIT + 1];
         let mut receive_again = Instant::now();
+        let input_changed = self.sharing.as_ref().map_or_else(
+            || Arc::new(Notify::new()),
+            |sharing| sharing.changed.clone(),
+        );
+        let mut advertised = None;
         loop {
+            self.refresh_sharing();
             publish(state, self.snapshot(), wake);
             tokio::select! {
                 _ = &mut shutdown => break,
+                _ = input_changed.notified() => {
+                    let current = self.input_port();
+                    if current != advertised {
+                        advertised = current;
+                        let _ = self.scan().await;
+                    }
+                }
                 cmd = commands.recv() => {
                     let Some(cmd) = cmd else { break };
                     if let Err(err) = self.command(cmd, &events_tx).await {
@@ -294,7 +366,7 @@ impl Worker {
                     };
                     if let Some((packet, candidate)) = Packet::parse(&bytes[..len], source, self.device_id) {
                         if packet.query {
-                            let reply = Packet::encode(self.device(), self.port, false);
+                            let reply = Packet::encode(self.device(), self.port, self.input_port(), false);
                             let _ = self.udp.send_to(&reply, source).await;
                         }
                         if self.candidates.len() < discovery::MAX_CANDIDATES || self.candidates.contains_key(&candidate.id) {
@@ -370,7 +442,7 @@ impl Worker {
     }
 
     async fn scan(&mut self) -> Result<()> {
-        let query = Packet::encode(self.device(), self.port, true);
+        let query = Packet::encode(self.device(), self.port, self.input_port(), true);
         self.addresses.clear();
         let mut broadcasts = Vec::new();
         if let Ok(interfaces) = if_addrs::get_if_addrs() {
@@ -430,18 +502,59 @@ impl Worker {
                 if !valid_name(name) {
                     return Err("设备名称须为 1–32 个字符。".into());
                 }
+                let enabled = self.sharing_enabled;
+                let role_changed = self.config.role != role;
+                if role_changed {
+                    self.stop_sharing().await?;
+                }
                 let mut config = self.config.clone();
                 config.name = name.into();
                 config.role = role;
                 self.cancel();
                 self.commit(config)?;
+                if role_changed && role != Role::Unselected {
+                    self.sharing_enabled = enabled;
+                }
                 let _ = self.scan().await;
             }
             Command::Remove(id) => {
                 self.cancel();
+                let enabled = self.sharing_enabled;
+                self.stop_sharing().await?;
                 let mut config = self.config.clone();
                 config.peers.retain(|peer| peer.id != id);
+                if config.layout.target == Some(id) {
+                    config.layout.target = None;
+                }
                 self.commit(config)?;
+                self.sharing_enabled = enabled;
+            }
+            Command::ToggleSharing => {
+                if self.sharing_enabled {
+                    self.stop_sharing().await?;
+                } else {
+                    if self.sharing.is_none() {
+                        return Err("当前环境没有键鼠接口。".into());
+                    }
+                    if self.config.role == Role::Unselected {
+                        return Err("请先选择本机角色。".into());
+                    }
+                    self.sharing_enabled = true;
+                }
+            }
+            Command::SaveLayout(layout) => {
+                if layout
+                    .target
+                    .is_some_and(|id| !self.config.peers.iter().any(|peer| peer.id == id))
+                {
+                    return Err("请先配对目标设备。".into());
+                }
+                let enabled = self.sharing_enabled;
+                self.stop_sharing().await?;
+                let mut config = self.config.clone();
+                config.layout = layout;
+                self.commit(config)?;
+                self.sharing_enabled = enabled;
             }
             Command::Scan => self.scan().await?,
             Command::Arm => {
@@ -473,6 +586,72 @@ impl Worker {
         Ok(())
     }
 
+    fn input_port(&self) -> Option<u16> {
+        self.sharing
+            .as_ref()
+            .and_then(|sharing| sharing.report().port)
+    }
+
+    async fn stop_sharing(&mut self) -> Result<()> {
+        self.sharing_enabled = false;
+        self.active_target = None;
+        if let Some(sharing) = &self.sharing {
+            sharing.stop().await?;
+        }
+        Ok(())
+    }
+
+    fn refresh_sharing(&mut self) {
+        let Some(sharing) = &self.sharing else { return };
+        let status = sharing.report().state;
+        if status == SharingState::Emergency {
+            self.sharing_enabled = false;
+            self.error = Some("已使用 Ctrl + Alt + Esc 暂停共享。".into());
+        }
+        if !self.sharing_enabled {
+            self.active_target = None;
+            sharing.update(Desired::default());
+            return;
+        }
+        let peers = &self.config.peers;
+        let selected = self
+            .config
+            .layout
+            .target
+            .and_then(|id| peers.iter().find(|peer| peer.id == id))
+            .or_else(|| (peers.len() == 1).then(|| &peers[0]));
+        let mut desired = Desired {
+            enabled: true,
+            role: self.config.role,
+            edge: self.config.layout.edge,
+            ..Desired::default()
+        };
+        match self.config.role {
+            Role::Server => {
+                if !matches!(status, SharingState::Connected { .. }) {
+                    self.active_target = selected.and_then(|peer| {
+                        let candidate = &self.candidates.get(&peer.id)?.candidate;
+                        if candidate.role != Role::Client {
+                            return None;
+                        }
+                        Some((
+                            peer.clone(),
+                            SocketAddrV4::new(*candidate.address.ip(), candidate.input_port?),
+                        ))
+                    });
+                }
+                desired.target = self.active_target.clone();
+            }
+            Role::Client => {
+                desired.controller = selected
+                    .or_else(|| peers.iter().find(|peer| peer.role == Role::Server))
+                    .cloned();
+            }
+            Role::Unselected => {}
+        }
+        sharing.update(desired);
+    }
+
     fn ensure_pairable(&self) -> Result<()> {
         if self.config.role == Role::Unselected {
             return Err("请先在偏好设置中选择设备角色。".into());
@@ -493,6 +672,7 @@ mod tests {
             Some(dir.path().into()),
             Ipv4Addr::LOCALHOST,
             Some((0, 0)),
+            None,
             || {},
         )
         .unwrap()
@@ -624,6 +804,198 @@ mod tests {
     }
 
     #[test]
+    fn paired_runtimes_share_only_after_edge_entry_and_release_on_focus_and_stop() {
+        use crate::{
+            input::{Capture, Disposition, Injection, Point},
+            test_input::FakeInput,
+        };
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let fake_a = Arc::new(FakeInput::default());
+        let fake_b = Arc::new(FakeInput::default());
+        let start = |dir: &tempfile::TempDir, fake: Arc<FakeInput>| {
+            Runtime::spawn(
+                Some(dir.path().into()),
+                Ipv4Addr::LOCALHOST,
+                Some((0, 0)),
+                Some(fake),
+                || {},
+            )
+            .unwrap()
+        };
+        let a = start(&a_dir, fake_a.clone());
+        let b = start(&b_dir, fake_b.clone());
+        let a_state = set_role(&a, "Controller", Role::Server);
+        let b_state = set_role(&b, "Receiver", Role::Client);
+        b.send(Command::Arm).unwrap();
+        wait(&b, |s| s.pairing == Pairing::Listening);
+        a.send(Command::Pair(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, b_state.port),
+            None,
+        ))
+        .unwrap();
+        let (a_token, a_code) = compare(&a);
+        let (b_token, b_code) = compare(&b);
+        assert_eq!(a_code, b_code);
+        a.send(Command::Decide {
+            token: a_token,
+            approve: true,
+        })
+        .unwrap();
+        b.send(Command::Decide {
+            token: b_token,
+            approve: true,
+        })
+        .unwrap();
+        wait(&a, |s| s.peers.len() == 1);
+        wait(&b, |s| s.peers.len() == 1);
+
+        a.send(Command::ToggleSharing).unwrap();
+        wait(&a, |s| s.sharing_state == SharingState::AwaitingPeer);
+        b.send(Command::ToggleSharing).unwrap();
+        wait(&b, |s| s.sharing_state == SharingState::Listening);
+        // Ask the production receiver's discovery socket for its actual
+        // advertisement and deliver it to the controller on localhost.
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let probe = Device {
+            id: Uuid::new_v4(),
+            name: "Probe".into(),
+            role: Role::Server,
+        };
+        socket
+            .send_to(
+                &Packet::encode(probe, 47834, None, true),
+                (Ipv4Addr::LOCALHOST, b_state.discovery_port),
+            )
+            .unwrap();
+        let mut bytes = [0; discovery::LIMIT];
+        let len = socket.recv_from(&mut bytes).unwrap().0;
+        socket
+            .send_to(&bytes[..len], (Ipv4Addr::LOCALHOST, a_state.discovery_port))
+            .unwrap();
+        wait(&a, |s| {
+            matches!(
+                s.sharing_state,
+                SharingState::Connected { paused: false, .. }
+            )
+        });
+        assert_eq!(
+            fake_a.capture_event(Capture::Key {
+                code: 0x41,
+                down: true,
+                repeat: false
+            }),
+            Disposition::Pass
+        );
+        assert_eq!(
+            fake_a.capture_event(Capture::Key {
+                code: 0x41,
+                down: false,
+                repeat: false
+            }),
+            Disposition::Pass
+        );
+        let enter = || {
+            let until = Instant::now() + Duration::from_secs(4);
+            let delta = Point { x: 8, y: 0 };
+            loop {
+                fake_a.capture_event(Capture::Move {
+                    at: Point { x: 600, y: 400 },
+                    delta,
+                });
+                if matches!(
+                    fake_a.capture_event(Capture::Move {
+                        at: Point { x: 1199, y: 400 },
+                        delta
+                    }),
+                    Disposition::Park(_)
+                ) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "controller did not accept edge entry"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let count = |event: Injection, minimum: usize| {
+            let until = Instant::now() + Duration::from_secs(4);
+            while fake_b
+                .injected
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&item| item == event)
+                .count()
+                < minimum
+            {
+                assert!(Instant::now() < until, "missing injection");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        enter();
+        let key = Capture::Key {
+            code: 0xa2,
+            down: true,
+            repeat: false,
+        };
+        let down = Injection::Key {
+            code: 0xa2,
+            down: true,
+        };
+        let up = Injection::Key {
+            code: 0xa2,
+            down: false,
+        };
+        assert_eq!(fake_a.capture_event(key), Disposition::Suppress);
+        count(down, 1);
+        b.set_configuration_focused(true);
+        count(up, 1);
+        wait(&a, |s| {
+            matches!(
+                s.sharing_state,
+                SharingState::Connected { paused: true, .. }
+            )
+        });
+        assert_eq!(
+            fake_a.capture_event(Capture::Key {
+                code: 0xa2,
+                down: false,
+                repeat: false
+            }),
+            Disposition::Pass
+        );
+        b.set_configuration_focused(false);
+        wait(&a, |s| {
+            matches!(
+                s.sharing_state,
+                SharingState::Connected { paused: false, .. }
+            )
+        });
+        enter();
+        assert_eq!(fake_a.capture_event(key), Disposition::Suppress);
+        count(down, 2);
+        // Publish a short focus pulse without waiting for the receiver thread.
+        b.set_configuration_focused(true);
+        b.set_configuration_focused(false);
+        count(up, 2);
+        fake_a.capture_event(Capture::Key {
+            code: 0xa2,
+            down: false,
+            repeat: false,
+        });
+        enter();
+        assert_eq!(fake_a.capture_event(key), Disposition::Suppress);
+        count(down, 3);
+        drop(a);
+        count(up, 3);
+    }
+
+    #[test]
     fn udp_query_gets_real_unicast_reply_with_active_quic_port() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket
@@ -640,7 +1012,7 @@ mod tests {
         };
         socket
             .send_to(
-                &Packet::encode(device.clone(), 47834, true),
+                &Packet::encode(device.clone(), 47834, None, true),
                 (Ipv4Addr::LOCALHOST, port),
             )
             .unwrap();

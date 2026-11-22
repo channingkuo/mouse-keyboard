@@ -1,7 +1,7 @@
-use crate::{ui, window};
+use crate::{tray, ui, window};
 use std::sync::{Arc, Mutex};
 
-use crate::lifecycle::{Lifecycle, NativeAction};
+use crate::lifecycle::{Command, Lifecycle, NativeAction};
 use crate::tray::{Commands, Tray};
 use eframe::egui;
 use winit::{
@@ -39,16 +39,44 @@ fn create_host(
     let runtime = if start_runtime {
         let state = state.clone();
         let context = context.clone();
-        Some(Arc::new(mouse_keyboard_core::Runtime::start(move || {
-            if state.lock().unwrap().visible {
-                if let Some(ctx) = context.lock().unwrap().as_ref() {
-                    ctx.request_repaint();
+        Some(Arc::new(mouse_keyboard_core::Runtime::start_with_input(
+            Arc::new(mouse_keyboard_platform::NativeInput::new()),
+            move || {
+                if state.lock().unwrap().visible {
+                    if let Some(ctx) = context.lock().unwrap().as_ref() {
+                        ctx.request_repaint();
+                    }
                 }
-            }
-        })?))
+            },
+        )?))
     } else {
         None
     };
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let ui_commands = commands.clone();
+    let ui_proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    let panel = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::menu_panel::MenuPanel::default(),
+    ));
+    #[cfg(target_os = "macos")]
+    let ui_panel = panel.clone();
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("mouse-keyboard")
+        .with_icon(
+            eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/app-icon.png"))
+                .expect("valid embedded icon"),
+        );
+    #[cfg(target_os = "macos")]
+    let viewport = viewport
+        .with_inner_size(crate::menu_panel::SIZE)
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_taskbar(false);
+    #[cfg(not(target_os = "macos"))]
+    let viewport = viewport
+        .with_inner_size([820.0, 580.0])
+        .with_min_inner_size([690.0, 460.0]);
     let ui_runtime = runtime.clone();
     let ui_state = state.clone();
     let ui_context = context.clone();
@@ -57,26 +85,21 @@ fn create_host(
     let gui = eframe::create_native(
         "mouse-keyboard",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_title("mouse-keyboard")
-                .with_icon(
-                    eframe::icon_data::from_png_bytes(include_bytes!(
-                        "../../../assets/app-icon.png"
-                    ))
-                    .expect("valid embedded icon"),
-                )
-                .with_inner_size([820.0, 580.0])
-                .with_min_inner_size([690.0, 460.0]),
+            viewport,
             renderer: eframe::Renderer::Glow,
             persist_window: false,
             ..Default::default()
         },
         Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            ui_panel.borrow_mut().set_surface(cc);
             let view = ui::Settings::new(&cc.egui_ctx, ui_runtime);
             *ui_context.lock().unwrap() = Some(cc.egui_ctx.clone());
             Ok(Box::new(Configuration {
                 state: ui_state,
                 view,
+                commands: ui_commands,
+                proxy: ui_proxy,
             }))
         }),
         event_loop,
@@ -86,7 +109,11 @@ fn create_host(
         runtime,
         state,
         context,
-        commands: Arc::new(Mutex::new(Vec::new())),
+        commands,
+        #[cfg(target_os = "macos")]
+        panel,
+        #[cfg(target_os = "macos")]
+        panel_focused: false,
         proxy: event_loop.create_proxy(),
         tray: None,
         window_id: None,
@@ -100,6 +127,10 @@ struct Host {
     state: Arc<Mutex<Lifecycle>>,
     context: Arc<Mutex<Option<egui::Context>>>,
     commands: Commands,
+    #[cfg(target_os = "macos")]
+    panel: std::rc::Rc<std::cell::RefCell<crate::menu_panel::MenuPanel>>,
+    #[cfg(target_os = "macos")]
+    panel_focused: bool,
     proxy: winit::event_loop::EventLoopProxy<eframe::UserEvent>,
     tray: Option<Tray>,
     window_id: Option<WindowId>,
@@ -116,7 +147,11 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.tray.is_none() {
             match Tray::new(self.proxy.clone(), self.commands.clone()) {
-                Ok(tray) => self.tray = Some(tray),
+                Ok(tray) => {
+                    #[cfg(target_os = "macos")]
+                    self.panel.borrow_mut().set_item(tray.status_item());
+                    self.tray = Some(tray);
+                }
                 Err(error) => {
                     let message = format!("Failed to create mouse-keyboard tray: {error}");
                     ui::report_startup_error(&message);
@@ -134,6 +169,17 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: eframe::UserEvent) {
         let commands = std::mem::take(&mut *self.commands.lock().unwrap());
         for command in commands {
+            #[cfg(target_os = "macos")]
+            let command = if command == Command::TogglePanel {
+                let state = self.state.lock().unwrap();
+                if state.visible {
+                    Command::Hide
+                } else {
+                    Command::Open(state.page)
+                }
+            } else {
+                command
+            };
             let action = self.state.lock().unwrap().apply(command);
             match action {
                 NativeAction::Exit => {
@@ -142,6 +188,13 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
                 }
                 NativeAction::CreateWindow => self.gui.resumed(event_loop),
                 NativeAction::Redraw => {
+                    #[cfg(target_os = "macos")]
+                    if command == Command::Hide {
+                        self.panel_focused = false;
+                        self.panel.borrow_mut().hide();
+                    } else {
+                        self.panel.borrow_mut().attach();
+                    }
                     if let Some(ctx) = self.context.lock().unwrap().as_ref() {
                         window::apply_commands(
                             ctx,
@@ -157,6 +210,12 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
                             .window_event(event_loop, id, WindowEvent::RedrawRequested);
                     }
                 }
+                #[cfg(target_os = "windows")]
+                NativeAction::ToggleSharing => {
+                    if let Some(runtime) = &self.runtime {
+                        let _ = runtime.send(mouse_keyboard_core::Command::ToggleSharing);
+                    }
+                }
                 NativeAction::None => {}
             }
         }
@@ -167,7 +226,32 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         self.window_id = Some(id);
+        #[cfg(target_os = "macos")]
+        let paint = matches!(event, WindowEvent::RedrawRequested);
+        #[cfg(target_os = "macos")]
+        if let WindowEvent::Focused(focused) = event {
+            let lost_focus = std::mem::replace(&mut self.panel_focused, focused) && !focused;
+            if lost_focus
+                && !self.panel.borrow().pointer_on_item()
+                && self.state.lock().unwrap().visible
+            {
+                tray::queue(&self.commands, &self.proxy, Command::Hide);
+            }
+        }
+        if let Some(runtime) = &self.runtime {
+            match event {
+                WindowEvent::Focused(focused) => runtime.set_configuration_focused(focused),
+                WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                    runtime.set_configuration_focused(false)
+                }
+                _ => {}
+            }
+        }
         self.gui.window_event(event_loop, id, event);
+        #[cfg(target_os = "macos")]
+        if paint {
+            self.panel.borrow_mut().focus_if_pending();
+        }
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
@@ -195,6 +279,8 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.panel.borrow_mut().hide();
         if self.gui_started() {
             self.gui.exiting(event_loop);
         }
@@ -205,6 +291,8 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
 struct Configuration {
     state: Arc<Mutex<Lifecycle>>,
     view: ui::Settings,
+    commands: Commands,
+    proxy: winit::event_loop::EventLoopProxy<eframe::UserEvent>,
 }
 
 impl eframe::App for Configuration {
@@ -212,8 +300,12 @@ impl eframe::App for Configuration {
         let mut state = self.state.lock().unwrap();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         window::apply_commands(ctx, &mut state, [], close_requested);
-        if state.visible {
-            self.view.show(ctx, &mut state.page);
+        #[cfg(target_os = "macos")]
+        if state.visible && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            tray::queue(&self.commands, &self.proxy, Command::Hide);
+        }
+        if state.visible && self.view.show(ctx, &mut state.page) {
+            tray::queue(&self.commands, &self.proxy, Command::Quit);
         }
     }
 }

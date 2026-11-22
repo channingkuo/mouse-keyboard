@@ -40,6 +40,10 @@ pub struct Config {
     pub discovery_port: u16,
     #[serde(default = "default_pairing_port")]
     pub pairing_port: u16,
+    #[serde(default = "default_input_port")]
+    pub input_port: u16,
+    #[serde(default)]
+    pub layout: crate::input::Layout,
 }
 
 impl Config {
@@ -51,6 +55,8 @@ impl Config {
             peers: Vec::new(),
             discovery_port: default_discovery_port(),
             pairing_port: default_pairing_port(),
+            input_port: default_input_port(),
+            layout: crate::input::Layout::default(),
         }
     }
 
@@ -87,6 +93,10 @@ impl Config {
 fn default_discovery_port() -> u16 {
     crate::discovery::PORT
 }
+fn default_input_port() -> u16 {
+    47835
+}
+
 fn default_pairing_port() -> u16 {
     crate::pairing::PORT
 }
@@ -184,6 +194,9 @@ impl Store {
             if config.discovery_port < 1024
                 || config.pairing_port < 1024
                 || config.discovery_port == config.pairing_port
+                || config.input_port < 1024
+                || config.input_port == config.discovery_port
+                || config.input_port == config.pairing_port
                 || config.schema != SCHEMA
                 || !valid_name(&config.name)
                 || config.peers.len() > MAX_PAIRED

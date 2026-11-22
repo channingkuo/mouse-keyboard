@@ -11,6 +11,10 @@ pub enum Command {
     Open(Page),
     Hide,
     Quit,
+    #[cfg(target_os = "windows")]
+    ToggleSharing,
+    #[cfg(target_os = "macos")]
+    TogglePanel,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -19,6 +23,8 @@ pub enum NativeAction {
     CreateWindow,
     Redraw,
     Exit,
+    #[cfg(target_os = "windows")]
+    ToggleSharing,
 }
 
 #[derive(Default)]
@@ -54,6 +60,14 @@ impl Lifecycle {
                     NativeAction::None
                 }
             }
+            #[cfg(target_os = "macos")]
+            Command::TogglePanel => self.apply(if self.visible {
+                Command::Hide
+            } else {
+                Command::Open(self.page)
+            }),
+            #[cfg(target_os = "windows")]
+            Command::ToggleSharing => NativeAction::ToggleSharing,
             Command::Quit => {
                 self.visible = false;
                 self.quitting = true;
