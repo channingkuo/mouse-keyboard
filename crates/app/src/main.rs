@@ -4,6 +4,9 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(test)]
+mod lifecycle;
+
 fn main() {
     // The tray/egui lifecycle is the next milestone, not part of initialization.
     eprintln!(
