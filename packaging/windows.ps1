@@ -1,0 +1,31 @@
+param(
+    [Parameter(Mandatory = $true)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version
+)
+$ErrorActionPreference = 'Stop'
+$binary = (Resolve-Path 'target/release/mouse-keyboard.exe').Path
+$bytes = [IO.File]::ReadAllBytes($binary)
+$peOffset = [BitConverter]::ToInt32($bytes, 0x3c)
+if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x4550 -or
+    [BitConverter]::ToUInt16($bytes, $peOffset + 4) -ne 0x8664) {
+    throw 'Expected an x86_64 Windows PE payload'
+}
+New-Item -ItemType Directory -Force dist | Out-Null
+$output = Join-Path (Resolve-Path dist) "mouse-keyboard-v$Version-windows-x86_64-setup.exe"
+$makensis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+& $makensis "/DVERSION=$Version" "/DBINARY=$binary" "/DOUTPUT=$output" 'packaging/windows.nsi'
+if ($LASTEXITCODE -ne 0 -or !(Test-Path $output)) { throw 'NSIS packaging failed' }
+
+# Run only on an isolated installer CI runner.
+if ($env:CI -eq 'true') {
+    $testDir = Join-Path $env:RUNNER_TEMP 'mouse-keyboard-install-check'
+    $install = Start-Process -FilePath $output -ArgumentList '/S', "/D=$testDir" -Wait -PassThru
+    if ($install.ExitCode -ne 0) { throw 'Silent installer smoke test failed' }
+    $installed = Join-Path $testDir 'mouse-keyboard.exe'
+    if ((Get-FileHash $binary).Hash -ne (Get-FileHash $installed).Hash) {
+        throw 'Installer payload does not match the checked executable'
+    }
+    $uninstall = Start-Process -FilePath (Join-Path $testDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+    if ($uninstall.ExitCode -ne 0 -or (Test-Path $installed)) {
+        throw 'Silent uninstaller smoke test failed'
+    }
+}

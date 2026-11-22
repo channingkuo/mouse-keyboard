@@ -59,6 +59,12 @@ fn create_host(
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("mouse-keyboard")
+                .with_icon(
+                    eframe::icon_data::from_png_bytes(include_bytes!(
+                        "../../../assets/app-icon.png"
+                    ))
+                    .expect("valid embedded icon"),
+                )
                 .with_inner_size([820.0, 580.0])
                 .with_min_inner_size([690.0, 460.0]),
             renderer: eframe::Renderer::Glow,

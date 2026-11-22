@@ -87,7 +87,7 @@ UI 通过有界消息队列提交带 request_id 的命令；只读快照带 revi
 
 ## 构建、测试与性能
 
-首版目标 Windows x64、macOS arm64/x86_64，分架构打包。发布手动触发，CI 默认只执行验证，不因推送 feat/fix 自动发布。
+首版目标 Windows x64、macOS arm64/x86_64，分架构打包。按后续发布约定，main 推送通过三平台检查后按 Cargo 版本发布新的 GitHub Release；PR 仅验证及打包。
 本机执行 cargo fmt --check、cargo clippy --workspace --all-targets -- -D warnings、cargo test --workspace；平台专用检查由各自 runner 执行，不能用 macOS 的成功代替 Windows 验证。
 自动化重点：角色切换状态机、配置损坏/原子写入、配对撤销、会话 epoch、按键超时释放、布局边界/DPI、剪贴板去环和限额。平台适配可用 mock 辅助，但不能替代实机输入验收。
 实机矩阵覆盖 Win→Mac、Mac→Win、Win→Win、Mac→Mac；每项留设备/系统/构建版本和结果，未跑项标明未验证。

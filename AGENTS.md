@@ -8,5 +8,5 @@
 - core 不依赖 egui、Tauri 或平台实现；platform 实现 core 定义的边界，app 负责组装。
 - 首版只使用局域网，不增加无线/USB 硬件和其他通信后端。
 - 新行为先定义验收与必要测试；提交前运行 README 的四项检查。双平台行为必须区分 CI 编译与实机验证。
-- Conventional Commits；每个逻辑单元小步提交；CI 不自动发布安装包。
+- Conventional Commits。每次提交都提高根 Cargo.toml 的 workspace 版本，并同步 Cargo.lock。main 推送通过三平台安装包检查后按版本发布新 GitHub Release。
 - Node 工具若后续确有必要，默认 pnpm；当前项目不需要 Node。

@@ -50,6 +50,14 @@ cargo run -p mouse-keyboard --example lifecycle_smoke --release --locked
 
 该程序复用生产 Host，自动注入三页打开和 20 次关闭事件后退出；实际菜单点击仍需平台操作验收。测试覆盖 app 生命周期、配置持久化以及本机 UDP/QUIC 双端配对。实机范围见 M2 验证记录。GUI 依赖只存在于 app；系统中文字体只读加载，不随程序分发。
 
+## 安装包与发布
+
+[GitHub Releases](https://github.com/channingkuo/mouse-keyboard/releases) 提供 macOS Apple Silicon DMG、macOS Intel DMG 和 Windows x86_64 每用户安装 EXE。macOS 使用 ad hoc 签名，尚无 Developer ID 公证，Windows 安装包尚无 Authenticode 签名。
+
+每次提交提高根 Cargo.toml 的 workspace 版本并同步 Cargo.lock。CI 检查推送到 main 的首父提交链版本逐次递增。三个目标全部通过四项检查和打包后，由推送的末尾提交创建 `v<version>` Release，附 SHA256SUMS。请逐次推送需要各自发布的版本。已有标签会导致发布失败，已发布资产保留。PR 和手动运行只生成 workflow artifacts。
+
+应用主图标和托盘图形源于同一设计。可用 `bash scripts/make-icon.sh` 与 ImageMagick 更新生成素材。
+
 ## 来源与许可
 
 新代码使用 MIT。上游固定参考提交为 `20e00a87615f049291b8821aafbedd7fe67e6e25`。M2 改写了配置、身份、发现和配对模块，保留上游版权与许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目与原 MyKVM 使用独立身份和配置，不承诺协议互通。

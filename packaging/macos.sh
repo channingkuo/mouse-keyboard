@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+version=${1:?version required}
+arch=${2:?architecture required}
+binary=${3:-target/release/mouse-keyboard}
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ "$arch" == arm64 || "$arch" == x86_64 ]]
+[[ "$(lipo -archs "$binary")" == "$arch" ]]
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+app="$stage/volume/Mouse Keyboard.app"
+mkdir -p "$app/Contents/"{MacOS,Resources} "$stage/AppIcon.iconset" dist
+install -m 755 "$binary" "$app/Contents/MacOS/mouse-keyboard"
+cp LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
+for points in 16 32 128 256 512; do
+    sips -z "$points" "$points" assets/app-icon.png --out "$stage/AppIcon.iconset/icon_${points}x${points}.png" >/dev/null
+    retina=$((points * 2))
+    sips -z "$retina" "$retina" assets/app-icon.png --out "$stage/AppIcon.iconset/icon_${points}x${points}@2x.png" >/dev/null
+done
+iconutil -c icns "$stage/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>io.github.channingkuo.mouse-keyboard</string>
+    <key>CFBundleName</key><string>Mouse Keyboard</string>
+    <key>CFBundleExecutable</key><string>mouse-keyboard</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$version</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>Discover and connect to your paired devices on the local network.</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+plutil -lint "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+ln -s /Applications "$stage/volume/Applications"
+output="dist/mouse-keyboard-v${version}-macos-${arch}.dmg"
+hdiutil create -volname "Mouse Keyboard" -srcfolder "$stage/volume" -format UDZO -ov "$output"
+hdiutil verify "$output"

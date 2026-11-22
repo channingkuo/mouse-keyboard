@@ -76,17 +76,10 @@ impl Tray {
 }
 
 fn icon() -> Result<Icon, tray_icon::BadIcon> {
-    let mut rgba = vec![0; 32 * 32 * 4];
-    for y in 0..32 {
-        for x in 0..32 {
-            let keyboard = (2..23).contains(&x) && (12..27).contains(&y);
-            let mouse = (25..31).contains(&x) && (5..23).contains(&y);
-            let key_gap = keyboard && (y == 17 || y == 22 || x == 7 || x == 13 || x == 19);
-            if (keyboard || mouse) && !key_gap {
-                let offset = (y * 32 + x) * 4;
-                rgba[offset..offset + 4].copy_from_slice(&[65, 145, 210, 255]);
-            }
-        }
-    }
-    Icon::from_rgba(rgba, 32, 32)
+    let bytes = if cfg!(target_os = "macos") {
+        include_bytes!("../../../assets/tray-template.rgba")
+    } else {
+        include_bytes!("../../../assets/tray.rgba")
+    };
+    Icon::from_rgba(bytes.to_vec(), 32, 32)
 }
