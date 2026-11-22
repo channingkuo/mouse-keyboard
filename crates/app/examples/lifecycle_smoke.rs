@@ -109,7 +109,7 @@ mod desktop {
         }
         let event_loop = builder.build()?;
         event_loop.set_control_flow(ControlFlow::Wait);
-        let host = create_host(&event_loop);
+        let host = create_host(&event_loop, false)?;
         let proxy = event_loop.create_proxy();
         std::thread::spawn(move || {
             for step in 0..42 {

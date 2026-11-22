@@ -22,7 +22,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let event_loop = builder.build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut host = create_host(&event_loop);
+    let mut host = create_host(&event_loop, true)?;
     event_loop.run_app(&mut host)?;
     if let Some(error) = host.error {
         return Err(error.into());
@@ -30,9 +30,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn create_host(event_loop: &EventLoop<eframe::UserEvent>) -> Host {
+fn create_host(
+    event_loop: &EventLoop<eframe::UserEvent>,
+    start_runtime: bool,
+) -> std::io::Result<Host> {
     let state = Arc::new(Mutex::new(Lifecycle::default()));
-    let context = Arc::new(Mutex::new(None));
+    let context = Arc::new(Mutex::new(None::<egui::Context>));
+    let runtime = if start_runtime {
+        let state = state.clone();
+        let context = context.clone();
+        Some(Arc::new(mouse_keyboard_core::Runtime::start(move || {
+            if state.lock().unwrap().visible {
+                if let Some(ctx) = context.lock().unwrap().as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        })?))
+    } else {
+        None
+    };
+    let ui_runtime = runtime.clone();
     let ui_state = state.clone();
     let ui_context = context.clone();
     // create_native only builds a handler. Delaying resumed keeps native windows,
@@ -41,25 +58,26 @@ fn create_host(event_loop: &EventLoop<eframe::UserEvent>) -> Host {
         "mouse-keyboard",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_title("mouse-keyboard · 配置")
-                .with_inner_size([620.0, 420.0])
-                .with_min_inner_size([500.0, 360.0]),
+                .with_title("mouse-keyboard")
+                .with_inner_size([820.0, 580.0])
+                .with_min_inner_size([690.0, 460.0]),
             renderer: eframe::Renderer::Glow,
             persist_window: false,
             ..Default::default()
         },
         Box::new(move |cc| {
-            let chinese_font = ui::install_font(&cc.egui_ctx);
+            let view = ui::Settings::new(&cc.egui_ctx, ui_runtime);
             *ui_context.lock().unwrap() = Some(cc.egui_ctx.clone());
             Ok(Box::new(Configuration {
                 state: ui_state,
-                chinese_font,
+                view,
             }))
         }),
         event_loop,
     );
-    Host {
+    Ok(Host {
         gui,
+        runtime,
         state,
         context,
         commands: Arc::new(Mutex::new(Vec::new())),
@@ -67,11 +85,12 @@ fn create_host(event_loop: &EventLoop<eframe::UserEvent>) -> Host {
         tray: None,
         window_id: None,
         error: None,
-    }
+    })
 }
 
 struct Host {
     gui: eframe::EframeWinitApplication<'static>,
+    runtime: Option<Arc<mouse_keyboard_core::Runtime>>,
     state: Arc<Mutex<Lifecycle>>,
     context: Arc<Mutex<Option<egui::Context>>>,
     commands: Commands,
@@ -173,12 +192,13 @@ impl ApplicationHandler<eframe::UserEvent> for Host {
         if self.gui_started() {
             self.gui.exiting(event_loop);
         }
+        self.runtime.take();
     }
 }
 
 struct Configuration {
     state: Arc<Mutex<Lifecycle>>,
-    chinese_font: bool,
+    view: ui::Settings,
 }
 
 impl eframe::App for Configuration {
@@ -187,7 +207,7 @@ impl eframe::App for Configuration {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         window::apply_commands(ctx, &mut state, [], close_requested);
         if state.visible {
-            ui::show(ctx, &mut state, self.chinese_font);
+            self.view.show(ctx, &mut state.page);
         }
     }
 }

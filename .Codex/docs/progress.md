@@ -4,36 +4,26 @@
 
 ## 当前状态
 
-M1 本轮实现、本机验证与双平台 CI 已完成并推送；Windows 实机/最低系统/休眠等验收保留待办，不宣称全部平台验收完成。
+M2 本机实现与验证完成，详见 [验证记录](../../docs/maintenance/003-M2验证与数据恢复.md)。双机物理局域网、Windows 桌面和休眠恢复待验证。
 
 ## 已完成
 
-- M0 独立 workspace、private GitHub 仓库与 Windows/macOS CI。
-- M1 实施计划、原生托盘、无窗启动、三页 egui 配置壳、关闭隐藏与退出。
-- 外层 winit 管理托盘和退出，首次 Open 才创建窗口；重开不依赖隐藏 HWND 的 WM_PAINT。
-- 12 项行为测试、README 四项检查、原生 smoke 20 次关开与退出。
-- macOS 真实菜单/关闭按钮 20 次循环、同一窗口复用、最小化恢复、accessory 无 Dock、真实菜单退出。
-- 独立审查的四项 Important 已修正；完整单实例关窗 CPU/RSS 基线已记录。
+- M0 独立 workspace、private GitHub 仓库和双平台 CI。
+- M1 托盘无窗启动、配置窗口隐藏与重开、macOS 20 次实机循环及资源基线。
+- M2 固定上游提交审计，独立配置和设备身份、IPv4 UDP 发现、QUIC 双端确认配对、移除配对、后台 runtime。
+- 配置页使用石墨侧栏和清晰的设备分组，显示本机地址、附近和已配对设备，支持手动添加、配对码核对和资料编辑。
+- 本机 19 项测试及 fmt、clippy、release build 通过。真实 macOS 配置窗关闭后同一设备仍应答 UDP，退出释放端口。
 
-## 远端与验证
+## 决策
 
-- 仓库：https://github.com/channingkuo/mouse-keyboard（PRIVATE）。
-- 生命周期提交：96c7253；托盘/窗口实现：2fe0770。
-- 实现 CI：https://github.com/channingkuo/mouse-keyboard/actions/runs/44990802620（Windows/macOS 均通过）。
-- 详细证据：docs/maintenance/002-M1验证记录.md。
-
-## 进行中
-
-无代码工作；最终文档 checkpoint 随本轮提交推送。
+- 配对使用一次性接收窗口与完整校验码，设备 ID 与证书指纹持久绑定。
+- 角色变化保留信任记录。配置写入成功后才发布新快照。
+- UDP 发现只提供候选。配对端点与将来的键鼠会话隔离。
 
 ## 待办
 
-- M1：Windows 实机菜单/隐窗唤醒/Explorer 重启/退出、Intel Mac、最低系统、休眠恢复和完整中文字形视觉验收。
-- M2：配置、身份、发现与配对迁移审计及独立 runtime。
-- M3–M5：按已批准设计迁移输入、布局、剪贴板并完成实机矩阵。
+- M2 物理双机和 Windows 实机、最低系统与休眠验证。
+- M3 审计共享会话、身份授权、角色切换、键鼠捕获和注入、布局及断线释放。
+- M4–M5 按设计迁移剪贴板、补齐实机矩阵与交付。
 
-## 风险与限制
-
-- M1 仅界面预览；角色/共享等功能禁用，不能作为可用 KVM。
-- CI 编译不能替代平台交互；MSRV、最低 OS、签名/安装包仍未验证。
-- 共享实现后需重新验证焦点暂停、关窗不重建会话及资源指标。
+远端为 private 的 channingkuo/mouse-keyboard。所有 gh 仓库操作显式指定该仓库，推送显式指定 origin。

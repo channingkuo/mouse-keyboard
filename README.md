@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-M1：已实现无窗启动、原生托盘菜单和三页 egui 配置窗口；关闭配置页后继续后台运行。macOS 已验证真实菜单与关闭按钮连续 20 次开关和最小化恢复。**目前没有网络、配对或键鼠共享功能，配置页为明确标注的界面预览，功能操作暂不可用。** Windows 实机交互与休眠恢复尚未验证；完整证据见 M1 验证记录。
+M2 已接通后台局域网发现和配对。托盘无窗启动，配置窗口提供设备列表、IPv4 手动添加、本机资料和双端校验码确认。关闭配置窗口后继续发现。键鼠共享、屏幕排列和剪贴板同步将在后续阶段接入。
 
 ## 文档
 
@@ -14,6 +14,8 @@ M1：已实现无窗启动、原生托盘菜单和三页 egui 配置窗口；关
 - [需求 001](docs/requirements/001-精简版键鼠共享.md)
 - [技术方案 001](docs/architecture/001-托盘与egui技术方案.md)
 - [已批准 Spec](docs/superpowers/specs/2026-11-22-mouse-keyboard-design.md)
+- [M2 实施计划](docs/superpowers/plans/2026-11-22-m2-identity-discovery-pairing.md)
+- [M2 验证、配对流程与数据恢复](docs/maintenance/003-M2验证与数据恢复.md)
 - [M1 实施计划](docs/superpowers/plans/2026-11-22-m1-tray-egui.md)
 - [M1 验证记录](docs/maintenance/002-M1验证记录.md)
 - [上游来源与迁移记录](docs/upstream/001-来源与迁移记录.md)
@@ -46,8 +48,8 @@ cargo build --workspace --release --locked
 cargo run -p mouse-keyboard --example lifecycle_smoke --release --locked
 ```
 
-该程序复用生产 Host，自动注入三页打开和 20 次关闭事件后退出；实际菜单点击仍需平台操作验收。12 项行为测试覆盖 app 生命周期，不代表输入共享通过测试。GUI 依赖只存在于 app；系统中文字体只读加载，不随程序分发。
+该程序复用生产 Host，自动注入三页打开和 20 次关闭事件后退出；实际菜单点击仍需平台操作验收。测试覆盖 app 生命周期、配置持久化以及本机 UDP/QUIC 双端配对。实机范围见 M2 验证记录。GUI 依赖只存在于 app；系统中文字体只读加载，不随程序分发。
 
 ## 来源与许可
 
-新代码使用 MIT。上游固定参考提交为 `20e00a87615f049291b8821aafbedd7fe67e6e25`。当前尚未导入上游产品代码；后续迁移需保留原版权与许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目与原 MyKVM 使用独立身份和配置，不承诺协议互通。
+新代码使用 MIT。上游固定参考提交为 `20e00a87615f049291b8821aafbedd7fe67e6e25`。M2 改写了配置、身份、发现和配对模块，保留上游版权与许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目与原 MyKVM 使用独立身份和配置，不承诺协议互通。

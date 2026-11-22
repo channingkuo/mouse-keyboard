@@ -21,9 +21,8 @@ impl Tray {
         commands: Commands,
     ) -> Result<Self, Box<dyn Error>> {
         let menu = Menu::new();
-        let status = MenuItem::new("M1 界面预览 · 共享未实现", false, None);
-        let server = MenuItem::new("Server：共享本机键鼠（未接入）", false, None);
-        let client = MenuItem::new("Client：接收远端控制（未接入）", false, None);
+        let status = MenuItem::new("局域网设备管理", false, None);
+        let server = MenuItem::new("主控端与接收端可在偏好设置切换", false, None);
         let sharing = MenuItem::new("开始共享（未接入）", false, None);
         let devices = MenuItem::new("设备与连接…", true, None);
         let layout = MenuItem::new("屏幕排列…", true, None);
@@ -33,7 +32,6 @@ impl Tray {
             &status,
             &PredefinedMenuItem::separator(),
             &server,
-            &client,
             &sharing,
             &PredefinedMenuItem::separator(),
             &devices,
@@ -49,14 +47,14 @@ impl Tray {
             (quit.id().clone(), Command::Quit),
         ];
         let icon = TrayIconBuilder::new()
-            .with_tooltip("mouse-keyboard · M1 界面预览")
+            .with_tooltip("mouse-keyboard")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(true)
             .with_icon_as_template(cfg!(target_os = "macos"))
             .with_icon(icon()?)
             .build()?;
         #[cfg(target_os = "windows")]
-        icon.set_tooltip(Some("mouse-keyboard · M1 界面预览"))?;
+        icon.set_tooltip(Some("mouse-keyboard"))?;
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if let Some((_, command)) = entries.iter().find(|(id, _)| *id == event.id) {
                 let mut pending = commands.lock().unwrap_or_else(|e| e.into_inner());
