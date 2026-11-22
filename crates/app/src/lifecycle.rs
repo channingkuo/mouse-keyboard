@@ -13,27 +13,51 @@ pub enum Command {
     Quit,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeAction {
+    None,
+    CreateWindow,
+    Redraw,
+    Exit,
+}
+
 #[derive(Default)]
 pub struct Lifecycle {
     pub visible: bool,
+    pub window_created: bool,
     pub page: Page,
     pub quitting: bool,
 }
 
 impl Lifecycle {
-    pub fn apply(&mut self, command: Command) {
+    pub fn apply(&mut self, command: Command) -> NativeAction {
         if self.quitting {
-            return;
+            return NativeAction::None;
         }
         match command {
             Command::Open(page) => {
+                let action = if self.window_created {
+                    NativeAction::Redraw
+                } else {
+                    NativeAction::CreateWindow
+                };
                 self.page = page;
+                self.window_created = true;
                 self.visible = true;
+                action
             }
-            Command::Hide => self.visible = false,
+            Command::Hide => {
+                self.visible = false;
+                if self.window_created {
+                    NativeAction::Redraw
+                } else {
+                    NativeAction::None
+                }
+            }
             Command::Quit => {
                 self.visible = false;
                 self.quitting = true;
+                NativeAction::Exit
             }
         }
     }
@@ -44,9 +68,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_open_creates_window_once_and_hidden_reopen_forces_frame() {
+        let mut state = Lifecycle::default();
+        assert_eq!(state.apply(Command::Hide), NativeAction::None);
+        assert!(!state.window_created);
+        assert_eq!(
+            state.apply(Command::Open(Page::Devices)),
+            NativeAction::CreateWindow
+        );
+        state.apply(Command::Hide);
+        assert_eq!(
+            state.apply(Command::Open(Page::Layout)),
+            NativeAction::Redraw
+        );
+    }
+
+    #[test]
+    fn quit_before_any_window_does_not_need_a_frame() {
+        let mut state = Lifecycle::default();
+        assert_eq!(state.apply(Command::Quit), NativeAction::Exit);
+        assert!(!state.window_created);
+    }
+
+    #[test]
     fn startup_is_hidden_and_alive() {
         let state = Lifecycle::default();
         assert!(!state.visible);
+        assert!(!state.window_created);
         assert!(!state.quitting);
     }
 
@@ -69,6 +117,7 @@ mod tests {
             state.apply(Command::Hide);
             assert!(!state.visible);
             assert_eq!(state.page, Page::Preferences);
+            assert!(state.window_created);
             assert!(!state.quitting);
         }
     }
