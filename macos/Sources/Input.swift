@@ -107,6 +107,7 @@ final class Desktop {
   private var pressed = Set<Int>(), held = Set<MouseButton>()
   private var cursor: CGPoint?
   private var scroll = Point(x: 0, y: 0)
+  private var associated = true
   weak var session: Session?
   var emergency: (() -> Void)?
   static var size: Size {
@@ -130,7 +131,16 @@ final class Desktop {
       held = []
     }
     release()
+    associate(true)
     session = nil
+  }
+  // Disconnecting the cursor from the mouse freezes the local pointer: every event keeps
+  // a constant absolute location and carries the device delta, which is what the remote
+  // side needs. Suppressing events at the session tap alone does not hold the pointer.
+  private func associate(_ value: Bool) {
+    guard value != associated else { return }
+    associated = value
+    CGAssociateMouseAndMouseCursorPosition(value ? 1 : 0)
   }
   func configure(_ current: Session, layout: Layout) throws {
     if !current.active {
@@ -205,10 +215,15 @@ final class Desktop {
         let d = Point(
           x: Int(event.getIntegerValueField(.mouseEventDeltaX)),
           y: Int(event.getIntegerValueField(.mouseEventDeltaY)))
+        let wasRemote = router?.cursor != nil
         guard let (message, park) = router?.move(at, d, held: !pressed.isEmpty || !held.isEmpty)
         else { return false }
         try session.send(message)
-        if let park { try parkCursor(park) }
+        if let park {
+          // Entering the remote screen disconnects the pointer; coming back reconnects it.
+          associate(!wasRemote)
+          parkCursor(park)
+        }
         return session.active
       default:
         guard
@@ -234,14 +249,9 @@ final class Desktop {
     event.setIntegerValueField(.eventSourceUserData, value: marker)
     event.post(tap: .cghidEventTap)
   }
-  // While remote, this tap holds the local pointer still, so a park has to travel as an
-  // event the tap ignores. Warping alone leaves the following hardware move reporting the
-  // whole park distance as its delta, which the router would read as a return.
-  private func parkCursor(_ point: Point) throws {
-    try post(
-      CGEvent(
-        mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point.cg,
-        mouseButton: .left))
+  // The pointer is disconnected from the mouse while remote, so placing it is a plain
+  // warp: no event is generated and the reported deltas stay device deltas.
+  private func parkCursor(_ point: Point) {
     CGWarpMouseCursorPosition(point.cg)
   }
   func apply(_ value: Event?) throws {
