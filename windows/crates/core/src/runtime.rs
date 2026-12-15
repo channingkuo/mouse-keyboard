@@ -278,6 +278,7 @@ struct Worker {
     port_issues: Vec<PortIssue>,
     discovery_port: u16,
     endpoint: Option<quinn::Endpoint>,
+    reserve_pairing_port: bool,
     port: u16,
     addresses: Vec<Ipv4Addr>,
     candidates: HashMap<Uuid, Seen>,
@@ -309,8 +310,9 @@ impl Worker {
                 .local_addr()?
                 .port();
         }
-        // Test runtimes ask the OS for a distinct pairing port.
-        let endpoint = if port == 0 {
+        // Test runtimes keep the OS-assigned port bound for their lifetime.
+        let reserve_pairing_port = port == 0;
+        let endpoint = if reserve_pairing_port {
             let endpoint = pairing::endpoint(&identity, SocketAddrV4::new(ip, port))?;
             port = endpoint.local_addr()?.port();
             Some(endpoint)
@@ -328,6 +330,7 @@ impl Worker {
             udp: udp.ok(),
             port_issues: Vec::new(),
             endpoint,
+            reserve_pairing_port,
             port,
             addresses: Vec::new(),
             candidates: HashMap::new(),
@@ -532,7 +535,7 @@ impl Worker {
                         }
                     }
                     self.pairing = Pairing::Idle;
-                    self.endpoint = None;
+                    self.release_pairing_endpoint();
                 }
             }
         }
@@ -558,8 +561,14 @@ impl Worker {
         self.armed_until = None;
         self.invitation = None;
         self.tasks.abort_all();
-        self.endpoint = None;
+        self.release_pairing_endpoint();
         self.pairing = Pairing::Idle;
+    }
+
+    fn release_pairing_endpoint(&mut self) {
+        if !self.reserve_pairing_port {
+            self.endpoint = None;
+        }
     }
 
     async fn scan(&mut self) -> Result<()> {
@@ -657,6 +666,9 @@ impl Worker {
         config.input_port = ports.input;
         self.commit(config)?;
         if current != ports {
+            if current.pairing != ports.pairing {
+                self.reserve_pairing_port = false;
+            }
             self.cancel();
             self.candidates.clear();
             self.discovery_port = ports.discovery;
@@ -960,6 +972,31 @@ mod tests {
             unreachable!()
         };
         (token, code)
+    }
+
+    #[tokio::test]
+    async fn cancelling_pairing_keeps_the_os_assigned_port_reserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let (config, identity) = store.load("Studio".into()).unwrap();
+        let mut worker = Worker::new(
+            store,
+            config,
+            Arc::new(identity),
+            (Ipv4Addr::LOCALHOST, 0, 0),
+            None,
+        )
+        .unwrap();
+        let address = worker.endpoint.as_ref().unwrap().local_addr().unwrap();
+
+        worker.cancel();
+
+        assert!(worker.pairing == Pairing::Idle);
+        assert!(worker.armed_until.is_none());
+        assert_eq!(
+            worker.endpoint.as_ref().and_then(|e| e.local_addr().ok()),
+            Some(address)
+        );
     }
 
     #[test]
