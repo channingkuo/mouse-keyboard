@@ -2,10 +2,13 @@
 set -euo pipefail
 version=${1:?version required}
 arch=${2:?architecture required}
-binary=${3:-target/release/mouse-keyboard}
+binary=${3:-macos/.build/release/MouseKeyboard}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ "$arch" == arm64 || "$arch" == x86_64 ]]
 [[ "$(lipo -archs "$binary")" == "$arch" ]]
+
+minimum=$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" {print $2}')
+[[ "$minimum" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -30,7 +33,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
-    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>LSMinimumSystemVersion</key><string>$minimum</string>
     <key>LSUIElement</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>Discover and connect to your paired devices on the local network.</string>
     <key>NSHighResolutionCapable</key><true/>
@@ -39,6 +42,11 @@ PLIST
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
+if [[ "$(uname -m)" == "$arch" ]]; then
+    "$app/Contents/MacOS/mouse-keyboard" --self-test
+else
+    echo "Cross-packaging $arch (minimum macOS $minimum), runtime test requires a matching host."
+fi
 ln -s /Applications "$stage/volume/Applications"
 output="dist/mouse-keyboard-v${version}-macos-${arch}.dmg"
 hdiutil create -volname "Mouse Keyboard" -srcfolder "$stage/volume" -format UDZO -ov "$output"

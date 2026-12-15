@@ -1,10 +1,12 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-11-22。
+最后更新：2026-12-15。
 
 ## 当前状态
 
-M3 已接入 M2 的配对与后台 runtime，本机验证已通过。三平台安装包由 GitHub Actions 测试、构建并发布。实机范围见 [M3 使用与验证](../../docs/maintenance/004-M3使用与验证.md)。
+0.3.0 本地候选版。用户要求 Mac 完全移除 Rust，macos/ 现为纯 SwiftPM 应用。Windows 的 Rust 工程保留在 windows/。两端按 protocol/ 中的 v1 规范通信，独立协议测试用于防止各自演进造成不兼容。旧版 egui 和过渡桥接记录已被本次决策取代。
+
+本机 Swift 自检、菜单 20 次开关、Swift 双端及 Swift 和 Windows Rust 核心双向回环、16 项核心测试与 Windows x64 目标 Clippy 通过。ARM 和 Intel 镜像校验通过。本地 Intel 包最低 macOS 13，尚未运行。Windows 安装包、双机键鼠和权限实测待验收。见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。
 
 ## 已完成
 

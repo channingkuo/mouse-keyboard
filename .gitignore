@@ -8,3 +8,4 @@
 !.env.example
 
 /dist/
+/macos/.build/

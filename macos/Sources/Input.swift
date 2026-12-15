@@ -1,0 +1,267 @@
+import CoreGraphics
+import Foundation
+
+struct Point: Equatable {
+  var x, y: Int
+  func bounded(_ size: Size) -> Point {
+    Point(x: min(max(x, 0), size.width - 1), y: min(max(y, 0), size.height - 1))
+  }
+  func project(_ from: Size, _ to: Size) -> Point {
+    Point(x: x * (to.width - 1) / (from.width - 1), y: y * (to.height - 1) / (from.height - 1))
+  }
+  var cg: CGPoint { CGPoint(x: x, y: y) }
+}
+struct Router {
+  var cursor: Point?
+  var armed = false
+  let edge: String
+  let local, remote: Size
+
+  mutating func move(_ at: Point, _ delta: Point, held: Bool) -> (Event?, Point?)? {
+    let horizontal = edge == "Left" || edge == "Right"
+    let positive = edge == "Right" || edge == "Bottom"
+    var park: Point?
+    if let cursor {
+      let proposed = Point(
+        x: cursor.x + min(2048, max(-2048, delta.x)), y: cursor.y + min(2048, max(-2048, delta.y)))
+      let coordinate = horizontal ? proposed.x : proposed.y
+      let limit = horizontal ? remote.width : remote.height
+      let next = proposed.bounded(remote)
+      if positive ? coordinate < 0 : coordinate >= limit {
+        self.cursor = nil
+        armed = false
+        var target = next.project(remote, local)
+        if horizontal {
+          target.x = positive ? local.width - 9 : 8
+        } else {
+          target.y = positive ? local.height - 9 : 8
+        }
+        return (nil, target)
+      }
+      self.cursor = next
+    } else {
+      if (12..<local.width - 12).contains(at.x) && (12..<local.height - 12).contains(at.y) {
+        armed = true
+      }
+      let d = horizontal ? delta.x : delta.y
+      let c = horizontal ? at.x : at.y
+      let limit = horizontal ? local.width : local.height
+      guard armed, !held, abs(d) <= 250, (-8...limit + 7).contains(c),
+        horizontal ? (0..<local.height).contains(at.y) : (0..<local.width).contains(at.x),
+        positive ? c >= limit - 2 && d > 0 && c - d >= limit - 26 : c <= 1 && d < 0 && c - d <= 25
+      else { return nil }
+      var start = at.bounded(local).project(local, remote)
+      if horizontal {
+        start.x = positive ? 8 : remote.width - 9
+      } else {
+        start.y = positive ? 8 : remote.height - 9
+      }
+      cursor = start
+      park = Point(x: local.width / 2, y: local.height / 2)
+    }
+    guard let cursor else { return nil }
+    return (
+      .Move(
+        x: UInt16(cursor.x * 65535 / (remote.width - 1)),
+        y: UInt16(cursor.y * 65535 / (remote.height - 1))), park
+    )
+  }
+}
+
+private let sides: [Int: (UInt64, CGEventFlags)] = [
+  54: (16, .maskCommand), 55: (8, .maskCommand), 56: (2, .maskShift), 58: (32, .maskAlternate),
+  59: (1, .maskControl), 60: (4, .maskShift), 61: (64, .maskAlternate), 62: (8192, .maskControl),
+]
+private let buttons: [MouseButton: (CGMouseButton, CGEventType, CGEventType, CGEventType)] = [
+  .Left: (.left, .leftMouseDown, .leftMouseUp, .leftMouseDragged),
+  .Right: (.right, .rightMouseDown, .rightMouseUp, .rightMouseDragged),
+  .Middle: (.center, .otherMouseDown, .otherMouseUp, .otherMouseDragged),
+]
+private let marker: Int64 = 0x4d4b_5357
+
+final class Desktop {
+  private var tap: CFMachPort?
+  private var router: Router?
+  private var pressed = Set<Int>(), held = Set<MouseButton>()
+  private var cursor: CGPoint?
+  private var scroll = Point(x: 0, y: 0)
+  weak var session: Session?
+  var emergency: (() -> Void)?
+  static var size: Size {
+    let rect = CGDisplayBounds(CGMainDisplayID())
+    return Size(width: Int(rect.width), height: Int(rect.height))
+  }
+  static func check(_ controller: Bool) throws {
+    if !CGPreflightPostEventAccess() { throw Failure("请在系统设置中允许辅助功能 / Allow Accessibility") }
+    if controller && !CGPreflightListenEventAccess() {
+      throw Failure("请在系统设置中允许输入监控 / Allow Input Monitoring")
+    }
+  }
+  func stop() {
+    router = nil
+    if let tap {
+      CFMachPortInvalidate(tap)
+      self.tap = nil
+      pressed = []
+      held = []
+    }
+    release()
+    session = nil
+  }
+  func configure(_ current: Session, edge: String) throws {
+    if !current.active {
+      stop()
+      return
+    }
+    session = current
+    guard current.controller, let remote = current.remote else { return }
+    router = Router(edge: edge, local: current.size, remote: remote)
+    if tap != nil { return }
+    let types: [CGEventType] = [
+      .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .leftMouseDown,
+      .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel,
+      .keyDown, .keyUp, .flagsChanged,
+    ]
+    guard
+      let port = CGEvent.tapCreate(
+        tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+        eventsOfInterest: types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) },
+        callback: { _, type, event, ctx in
+          let desktop = Unmanaged<Desktop>.fromOpaque(ctx!).takeUnretainedValue()
+          return desktop.capture(type, event) ? nil : Unmanaged.passUnretained(event)
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+    else { throw Failure("无法开启输入监听") }
+    tap = port
+    CFRunLoopAddSource(
+      CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
+    CGEvent.tapEnable(tap: port, enable: true)
+  }
+  private func capture(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    guard let session, session.active, event.getIntegerValueField(.eventSourceUserData) != marker
+    else { return false }
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+      session.fail(Failure("输入监听中断"))
+      return false
+    }
+    let remote = router?.cursor != nil
+    do {
+      switch type {
+      case .keyDown, .keyUp, .flagsChanged:
+        let mac = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        if mac == 53 && type == .keyDown && event.flags.contains([.maskControl, .maskAlternate]) {
+          emergency?()
+          return true
+        }
+        guard let vk = mac == 76 ? 13 : virtualKeys[mac] else { return false }
+        let down =
+          type == .flagsChanged
+          ? event.flags.rawValue & (sides[mac]?.0 ?? 0) != 0 : type == .keyDown
+        if remote && !pressed.contains(mac)
+          && (!down || event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+        {
+          return false
+        }
+        if down { pressed.insert(mac) } else { pressed.remove(mac) }
+        if remote { try session.send(.Key(code: UInt16(vk), down: down)) }
+      case .scrollWheel:
+        if remote {
+          try session.send(
+            .Scroll(
+              x: Int32(clamping: event.getIntegerValueField(.scrollWheelEventDeltaAxis2) * 120),
+              y: Int32(clamping: event.getIntegerValueField(.scrollWheelEventDeltaAxis1) * 120)))
+        }
+      case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+        let at = Point(x: Int(event.location.x.rounded()), y: Int(event.location.y.rounded()))
+        let d = Point(
+          x: Int(event.getIntegerValueField(.mouseEventDeltaX)),
+          y: Int(event.getIntegerValueField(.mouseEventDeltaY)))
+        guard let (message, park) = router?.move(at, d, held: !pressed.isEmpty || !held.isEmpty)
+        else { return false }
+        try session.send(message)
+        if let park { CGWarpMouseCursorPosition(park.cg) }
+        return session.active
+      default:
+        guard
+          let (button, info) = buttons.first(where: { $0.value.1 == type || $0.value.2 == type }),
+          button != .Middle || event.getIntegerValueField(.mouseEventButtonNumber) == 2
+        else { return false }
+        let down = type == info.1
+        if down { held.insert(button) } else if held.remove(button) == nil { return false }
+        if remote { try session.send(.Button(button: button, down: down)) }
+      }
+      return remote && session.active
+    } catch {
+      session.fail(error)
+      return false
+    }
+  }
+
+  private func post(_ event: CGEvent?) throws {
+    guard let event else { throw Failure("无法生成输入事件") }
+    var flags = CGEventFlags()
+    for key in pressed { if let side = sides[key] { flags.formUnion(side.1) } }
+    event.flags = flags
+    event.setIntegerValueField(.eventSourceUserData, value: marker)
+    event.post(tap: .cghidEventTap)
+  }
+  func apply(_ value: Event?) throws {
+    guard let value else {
+      release()
+      return
+    }
+    switch value {
+    case .Move(let x, let y):
+      let size = Self.size
+      let at = CGPoint(x: Int(x) * (size.width - 1) / 65535, y: Int(y) * (size.height - 1) / 65535)
+      let drag = held.first.flatMap { buttons[$0] }
+      try post(
+        CGEvent(
+          mouseEventSource: nil, mouseType: drag?.3 ?? .mouseMoved, mouseCursorPosition: at,
+          mouseButton: drag?.0 ?? .left))
+      cursor = at
+    case .Button(let b, let down):
+      guard let at = cursor, let info = buttons[b], down || held.contains(b) else { return }
+      try post(
+        CGEvent(
+          mouseEventSource: nil, mouseType: down ? info.1 : info.2, mouseCursorPosition: at,
+          mouseButton: info.0))
+      if down { held.insert(b) } else { held.remove(b) }
+    case .Key(let code, let down):
+      let vk = [16: 160, 17: 162, 18: 164][Int(code)] ?? Int(code)
+      guard cursor != nil, let key = virtualKeys.first(where: { $0.value == vk })?.key,
+        down || pressed.contains(key)
+      else { return }
+      try keyEvent(key, down)
+    case .Scroll(let x, let y):
+      guard cursor != nil else { return }
+      scroll.x += max(-12000, min(12000, Int(x)))
+      scroll.y += max(-12000, min(12000, Int(y)))
+      if abs(scroll.x) >= 120 || abs(scroll.y) >= 120 {
+        try post(
+          CGEvent(
+            scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+            wheel1: Int32(scroll.y / 120), wheel2: Int32(scroll.x / 120), wheel3: 0))
+        scroll.x %= 120
+        scroll.y %= 120
+      }
+    }
+  }
+  private func keyEvent(_ key: Int, _ down: Bool) throws {
+    if down { pressed.insert(key) } else { pressed.remove(key) }
+    do {
+      try post(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: down))
+    } catch {
+      if !down { pressed.insert(key) }
+      throw error
+    }
+  }
+  func release() {
+    guard cursor != nil else { return }
+    for key in pressed { try? keyEvent(key, false) }
+    for b in held { try? apply(.Button(button: b, down: false)) }
+    if held.isEmpty && pressed.isEmpty {
+      cursor = nil
+      scroll = Point(x: 0, y: 0)
+    }
+  }
+}

@@ -23,6 +23,14 @@ jobs:
           PUSH_BEFORE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before || '' }}
         run: python3 scripts/version.py >> "$GITHUB_OUTPUT"
 
+  interop:
+    name: Swift and Windows protocol tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash protocol/test.sh
+
   check:
     name: Check and package (${{ matrix.platform }})
     needs: version
@@ -44,20 +52,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
+        if: runner.os == 'Windows'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      - name: Build release
+      - if: runner.os == 'Windows'
+        run: cargo fmt --all --check
+      - if: runner.os == 'Windows'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - if: runner.os == 'Windows'
+        run: cargo test --workspace --locked
+      - name: Build and test native SwiftUI app
         if: runner.os == 'macOS'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "12.0"
-        run: cargo build --workspace --release --locked
+        run: bash macos/build.sh
       - name: Build release
         if: runner.os == 'Windows'
-        run: cargo build --workspace --release --locked
+        run: cargo build -p mouse-keyboard --release --locked
       - name: Build and verify DMG
         if: runner.os == 'macOS'
         env:
@@ -85,7 +95,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [version, check]
+    needs: [version, check, interop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
