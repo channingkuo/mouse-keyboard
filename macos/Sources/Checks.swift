@@ -48,31 +48,36 @@ func selfTest() throws {
       let entry = boundary(offset + 150)
       precondition(aligned.move(entry, delta, held: false) != nil)
       precondition((horizontal ? aligned.cursor?.y : aligned.cursor?.x) == 150)
-      let returned = aligned.move(entry, Point(x: -10 * dx, y: -10 * dy), held: false)?.1
-      precondition((horizontal ? returned?.y : returned?.x) == offset + 150)
+      guard case .returnToLocal(let returned)? = aligned.move(
+        entry, Point(x: -10 * dx, y: -10 * dy), held: false)
+      else { preconditionFailure("Expected return to the aligned edge") }
+      precondition((horizontal ? returned.y : returned.x) == offset + 150)
     }
     precondition(router.move(at, delta, held: false) == nil)
     _ = router.move(Point(x: 100, y: 100), Point(x: 1, y: 0), held: false)
     precondition(router.move(at, delta, held: true) == nil)
-    precondition(router.move(at, delta, held: false)?.0 != nil)
-    let back = router.move(at, Point(x: -10 * dx, y: -10 * dy), held: false)
-    precondition(back?.1 != nil && back?.0 == nil && router.cursor == nil)
-
-    // The tap holds the local pointer still, so parking it surfaces as one jump of the
-    // whole park distance on the next hardware move. That must not read as a return.
-    var parked = Router(
-      armed: true, edge: edge, local: size, remote: Size(width: 1280, height: 720))
-    precondition(parked.move(at, delta, held: false)?.1 != nil)
-    let jump = parked.move(
-      Point(x: size.width / 2, y: size.height / 2),
-      Point(x: -950 * dx, y: -950 * dy), held: false)
-    precondition(jump?.0 != nil && jump?.1 == nil && parked.cursor != nil)
-    var returned: Point?
-    for _ in 0..<4 {
-      let step = parked.move(at, Point(x: -3 * dx, y: -3 * dy), held: false)
-      returned = step?.1 ?? returned
+    guard case .enterRemote(let firstMove)? = router.move(at, delta, held: false) else {
+      preconditionFailure("Expected handoff at the configured edge")
     }
-    precondition(returned != nil && parked.cursor == nil)
+
+    // Once the Mac pointer is frozen, subsequent events all report the same location.
+    // A large spurious delta must not relinquish control. Normal deltas still move the
+    // Windows pointer, and moving back across the entry edge hands control to the Mac.
+    let jump = router.move(at, Point(x: -950 * dx, y: -950 * dy), held: false)
+    precondition(jump == .moveRemote(firstMove))
+    guard case .moveRemote(let nextMove)? = router.move(at, delta, held: false) else {
+      preconditionFailure("Expected movement at a fixed local cursor location")
+    }
+    precondition(nextMove != firstMove)
+    guard case .returnToLocal(let back)? = router.move(
+      at, Point(x: -10 * dx, y: -10 * dy), held: false)
+    else { preconditionFailure("Expected return to the Mac") }
+    precondition(dx == 0 ? back.y == (dy > 0 ? size.height - 9 : 8)
+                         : back.x == (dx > 0 ? size.width - 9 : 8))
+    precondition(router.cursor == nil)
+    precondition(router.move(at, delta, held: false) == nil)
+    _ = router.move(Point(x: 100, y: 100), Point(x: 1, y: 0), held: false)
+    precondition(router.move(at, delta, held: false) == .enterRemote(firstMove))
   }
   precondition(localIP("192.168.1.2") && !localIP("8.8.8.8"))
 }

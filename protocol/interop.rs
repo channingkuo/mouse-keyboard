@@ -125,6 +125,10 @@ async fn exercise(dial: bool) {
             button: Button::Left,
             down: true,
         },
+        Event::Button {
+            button: Button::Left,
+            down: false,
+        },
         Event::Scroll { x: -120, y: 240 },
         Event::Release,
     ];

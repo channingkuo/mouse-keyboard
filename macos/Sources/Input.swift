@@ -10,6 +10,12 @@ struct Point: Equatable {
   var cg: CGPoint { CGPoint(x: x, y: y) }
 }
 struct Router {
+  enum Motion: Equatable {
+    case enterRemote(Event)
+    case moveRemote(Event)
+    case returnToLocal(Point)
+  }
+
   var cursor: Point?
   var armed = false
   let edge: String
@@ -37,15 +43,12 @@ struct Router {
       y: UInt16(point.y * 65535 / (remote.height - 1)))
   }
 
-  mutating func move(_ at: Point, _ delta: Point, held: Bool) -> (Event?, Point?)? {
+  mutating func move(_ at: Point, _ delta: Point, held: Bool) -> Motion? {
     let positive = edge == "Right" || edge == "Bottom"
-    var park: Point?
     if let cursor {
-      // Entry already rejects a jump of more than 250 points. Parking the local pointer
-      // can surface as one jump of the whole park distance on the next hardware move, so
-      // hold the remote position instead of reading it as a return.
+      // Keep a discontinuous local delta from immediately returning control.
       if abs(delta.x) > 250 || abs(delta.y) > 250 {
-        return (encode(cursor), nil)
+        return .moveRemote(encode(cursor))
       }
       let proposed = Point(
         x: cursor.x + min(2048, max(-2048, delta.x)), y: cursor.y + min(2048, max(-2048, delta.y)))
@@ -62,9 +65,10 @@ struct Router {
         } else {
           target.y = positive ? local.height - 9 : 8
         }
-        return (nil, target)
+        return .returnToLocal(target)
       }
       self.cursor = next
+      return .moveRemote(encode(next))
     } else {
       if (12..<local.width - 12).contains(at.x) && (12..<local.height - 12).contains(at.y) {
         armed = true
@@ -83,10 +87,8 @@ struct Router {
         start.y = positive ? 8 : remote.height - 9
       }
       cursor = start
-      park = Point(x: local.width / 2, y: local.height / 2)
+      return .enterRemote(encode(start))
     }
-    guard let cursor else { return nil }
-    return (encode(cursor), park)
   }
 }
 
@@ -131,16 +133,19 @@ final class Desktop {
       held = []
     }
     release()
-    associate(true)
+    do { try associate(true) } catch { NSLog("%@", error.localizedDescription) }
     session = nil
   }
   // Disconnecting the cursor from the mouse freezes the local pointer: every event keeps
   // a constant absolute location and carries the device delta, which is what the remote
   // side needs. Suppressing events at the session tap alone does not hold the pointer.
-  private func associate(_ value: Bool) {
+  private func associate(_ value: Bool) throws {
     guard value != associated else { return }
+    let result = CGAssociateMouseAndMouseCursorPosition(value ? 1 : 0)
+    guard result == .success else {
+      throw Failure("无法切换 Mac 光标控制 / Could not switch Mac cursor control (\(result.rawValue))")
+    }
     associated = value
-    CGAssociateMouseAndMouseCursorPosition(value ? 1 : 0)
   }
   func configure(_ current: Session, layout: Layout) throws {
     if !current.active {
@@ -149,6 +154,8 @@ final class Desktop {
     }
     session = current
     guard current.controller, let remote = current.remote else { return }
+    // A gate update resets the route even when the existing event tap can be reused.
+    try associate(true)
     router = Router(
       edge: layout.edge, local: current.size, remote: remote,
       alignment: layout.alignment ?? .proportional)
@@ -215,14 +222,23 @@ final class Desktop {
         let d = Point(
           x: Int(event.getIntegerValueField(.mouseEventDeltaX)),
           y: Int(event.getIntegerValueField(.mouseEventDeltaY)))
-        let wasRemote = router?.cursor != nil
-        guard let (message, park) = router?.move(at, d, held: !pressed.isEmpty || !held.isEmpty)
+        guard let motion = router?.move(at, d, held: !pressed.isEmpty || !held.isEmpty)
         else { return false }
-        try session.send(message)
-        if let park {
-          // Entering the remote screen disconnects the pointer; coming back reconnects it.
-          associate(!wasRemote)
-          parkCursor(park)
+        switch motion {
+        case .enterRemote(let message):
+          // Freeze at the exit edge before sending any input. A center warp here can
+          // contaminate the next mouse delta.
+          try associate(false)
+          try session.send(message)
+        case .moveRemote(let message):
+          try session.send(message)
+        case .returnToLocal(let at):
+          let result = CGWarpMouseCursorPosition(at.cg)
+          try associate(true)
+          guard result == .success else {
+            throw Failure("无法恢复 Mac 光标位置 / Could not restore Mac cursor position (\(result.rawValue))")
+          }
+          try session.send(nil)
         }
         return session.active
       default:
@@ -248,11 +264,6 @@ final class Desktop {
     event.flags = flags
     event.setIntegerValueField(.eventSourceUserData, value: marker)
     event.post(tap: .cghidEventTap)
-  }
-  // The pointer is disconnected from the mouse while remote, so placing it is a plain
-  // warp: no event is generated and the reported deltas stay device deltas.
-  private func parkCursor(_ point: Point) {
-    CGWarpMouseCursorPosition(point.cg)
   }
   func apply(_ value: Event?) throws {
     guard let value else {

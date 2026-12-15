@@ -37,7 +37,8 @@ enum Interop {
             input = session
             var expected: [Event?] = [
               .Move(x: 65535, y: 123), .Key(code: 65, down: true),
-              .Button(button: .Left, down: true), .Scroll(x: -120, y: 240), nil,
+              .Button(button: .Left, down: true), .Button(button: .Left, down: false),
+              .Scroll(x: -120, y: 240), nil,
             ]
             func success() {
               print("input")
