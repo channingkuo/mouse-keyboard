@@ -1,12 +1,60 @@
-# mouse-keyboard 项目约定
+# AGENTS.md — mouse-keyboard
 
-- 默认中文沟通；源码注释与 Rust 文档注释使用英文。
-- 先读 docs/requirements/001-精简版键鼠共享.md 和已批准设计；按 M0–M5 逐步推进，不一次性导入整个上游。
-- 当前阶段和遗留事项见 .Codex/docs/progress.md；阶段完成后记录 checkpoint 与决策原因。
-- origin 是独立 mouse-keyboard 仓库。不得向 XxMinor/mykvm 推送，不继承其 bate 分支或自动发布规则。
-- 上游代码迁入前记录路径、固定提交、修改理由和许可证；不迁移原应用标识、证书、更新公钥或用户数据。
-- core 不依赖 egui、Tauri 或平台实现；platform 实现 core 定义的边界，app 负责组装。
-- 首版只使用局域网，不增加无线/USB 硬件和其他通信后端。
-- 新行为先定义验收与必要测试；提交前运行 README 的四项检查。双平台行为必须区分 CI 编译与实机验证。
-- Conventional Commits。每次提交都提高根 Cargo.toml 的 workspace 版本，并同步 Cargo.lock。main 推送通过三平台安装包检查后按版本发布新 GitHub Release。
-- Node 工具若后续确有必要，默认 pnpm；当前项目不需要 Node。
+## 项目信息
+
+**目标**　在同一局域网内，用一套键鼠控制两台 macOS 或 Windows 电脑，并通过屏幕边缘切换控制。
+
+**技术栈**　macOS 使用 SwiftPM、AppKit、Network.framework、CoreGraphics。Windows 使用 Rust 2021、Cargo workspace 和 Win32。
+
+**初始化**　2026-11-22。
+
+## 快速命令
+
+从仓库根目录执行。
+
+```bash
+# macOS 构建、自检与启动
+bash macos/build.sh
+macos/.build/release/MouseKeyboard
+
+# Windows Rust 工作区四项检查
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+
+# 在 Windows 交互桌面启动
+cargo run -p mouse-keyboard --release --locked
+
+# 在装有 Swift 和 Rust 的 Mac 上验证两端协议互通
+bash protocol/test.sh
+```
+
+## 架构概览
+
+| 路径 | 职责 |
+| --- | --- |
+| `macos/` | 独立 Swift 应用，负责菜单栏、权限、设备身份、会话与键鼠控制。 |
+| `windows/src/` | Win32 托盘、编辑对话框与运行时组装。 |
+| `windows/crates/core/` | 配置、设备发现、配对、共享会话和输入路由。 |
+| `windows/crates/platform/` | 实现 core 定义的输入捕获、注入及平台边界。 |
+| `protocol/` | 两端共用的局域网 v1 协议和互通测试。 |
+
+## 项目特有规范
+
+- 默认中文沟通。源码注释和 Rust 文档注释使用英文。
+- 修改功能前先读[需求 001](docs/requirements/001-精简版键鼠共享.md)、[已批准设计](docs/superpowers/specs/2026-11-22-mouse-keyboard-design.md)及当前进度。按 M0–M5 的阶段目标实施，阶段结束记录 checkpoint 和决策原因。
+- Windows core 保持独立于 UI 和平台实现。platform 实现 core 的接口，app 负责组装。两端协议变更须同步更新并运行互通测试。
+- 首版通信使用局域网，产品范围限于软件实现，沿用现有通信后端。
+- 新行为先明确验收条件和必要测试。提交前运行 README 中的四项 Rust 检查及受影响端的检查。分别记录 CI 编译、回环测试与实机验证结果。
+- GitHub 命令显式指定 `channingkuo/mouse-keyboard`，推送显式指定 `origin`。
+- 提交使用 Conventional Commits。每次提交提高根 `Cargo.toml` 的 workspace 版本并同步 `Cargo.lock`。推送到 `main` 后，由 CI 在三平台打包及互通检查通过后按版本发布 GitHub Release。
+- 项目当前无需 Node。新增 Node 工具时使用 pnpm。
+
+全局规范见 `~/.Codex/AGENTS.md`。
+
+## Memory 位置
+
+- 当前快照 [`.Codex/docs/progress.md`](.Codex/docs/progress.md)
+- 工作日志 [`.Codex/docs/memory/`](.Codex/docs/memory/)，按 `YYYY-MM-DD.md` 记录。
+- 复盘记录使用 `.Codex/docs/postmortem/`。
