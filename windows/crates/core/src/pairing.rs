@@ -167,7 +167,11 @@ pub async fn pair(
     tokio::time::timeout(TIMEOUT, async {
         let (connection, initiator, expected) = match target {
             Target::Outbound(endpoint, addr, id) => {
-                (endpoint.connect(addr.into(), SERVER_NAME)?.await?, true, id)
+                // An unarmed peer has no listener. Keep the approval window separate.
+                let connect = endpoint.connect(addr.into(), SERVER_NAME)?;
+                let connection = tokio::time::timeout(Duration::from_secs(3),connect).await
+                    .map_err(|_| "连接超时，请确认对方已允许配对 / Connection timed out. Check Allow pairing.")??;
+                (connection,true,id)
             }
             Target::Inbound(incoming) => ((*incoming).await?, false, None),
         };

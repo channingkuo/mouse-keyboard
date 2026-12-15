@@ -235,7 +235,8 @@ impl Store {
             }
             let mut config = config;
             if config.uses_host_name == Some(true)
-                || (config.uses_host_name.is_none() && matches!(config.name.as_str(), "本机" | "Mac"))
+                || (config.uses_host_name.is_none()
+                    && matches!(config.name.as_str(), "本机" | "Mac"))
             {
                 config.name = initial_name;
                 config.uses_host_name = Some(true);
@@ -292,6 +293,7 @@ mod tests {
         let (mut config, identity) = store.load("Test".into()).unwrap();
         config.role = Role::Server;
         config.name = "Studio".into();
+        config.uses_host_name = Some(false);
         store.save(&config).unwrap();
         drop(store);
         let (config, reloaded) = Store::open(path).unwrap().load("Other".into()).unwrap();

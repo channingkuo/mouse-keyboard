@@ -32,6 +32,25 @@ func selfTest() throws {
     var router = Router(edge: edge, local: size, remote: Size(width: 1280, height: 720))
     let at = Point(x: x, y: y)
     let delta = Point(x: dx, y: dy)
+    for alignment in [Alignment.start, .end] {
+      let horizontal = dx != 0
+      let offset = alignment == .start ? 0 : (horizontal ? 360 : 640)
+      let outside = alignment == .start ? 1000 : 10
+      func boundary(_ value: Int) -> Point {
+        horizontal ? Point(x: x, y: value) : Point(x: value, y: y)
+      }
+      var aligned = Router(
+        armed: true, edge: edge, local: size, remote: Size(width: 1280, height: 720),
+        alignment: alignment)
+      precondition(
+        aligned.move(boundary(horizontal ? outside : (offset == 0 ? 1500 : 10)), delta, held: false)
+          == nil)
+      let entry = boundary(offset + 150)
+      precondition(aligned.move(entry, delta, held: false) != nil)
+      precondition((horizontal ? aligned.cursor?.y : aligned.cursor?.x) == 150)
+      let returned = aligned.move(entry, Point(x: -10 * dx, y: -10 * dy), held: false)?.1
+      precondition((horizontal ? returned?.y : returned?.x) == offset + 150)
+    }
     precondition(router.move(at, delta, held: false) == nil)
     _ = router.move(Point(x: 100, y: 100), Point(x: 1, y: 0), held: false)
     precondition(router.move(at, delta, held: true) == nil)

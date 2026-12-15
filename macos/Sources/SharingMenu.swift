@@ -55,6 +55,7 @@ final class SharingMenu {
   }
 
   func populate(_ menu: NSMenu) {
+    model.refreshPermissions()
     menu.removeAllItems()
     label(menu, s.name.isEmpty ? "Mouse Keyboard" : s.name)
     label(menu, [s.summary, s.detail].compactMap { $0 }.joined(separator: " · "))
@@ -80,6 +81,15 @@ final class SharingMenu {
         [
           ("Left", t("左侧", "Left")), ("Right", t("右侧", "Right")),
           ("Top", t("上方", "Top")), ("Bottom", t("下方", "Bottom")),
+        ])
+      let side = ["Left", "Right"].contains(s.layout.edge)
+      choice(
+        menu, t("屏幕对齐", "Screen alignment"), "alignment",
+        (s.layout.alignment ?? .proportional).rawValue,
+        [
+          ("proportional", t("按比例", "Proportional")),
+          ("start", side ? t("上对齐", "Top") : t("左对齐", "Left")),
+          ("end", side ? t("下对齐", "Bottom") : t("右对齐", "Right")),
         ])
       if s.enabled { label(menu, t("紧急暂停", "Emergency pause") + "  ⌃⌥⎋") }
     }
@@ -139,11 +149,26 @@ final class SharingMenu {
     choice(
       menu, t("语言", "Language"), "language", s.language,
       [("Chinese", "简体中文"), ("English", "English")])
-    let permissions = submenu(menu, t("系统权限", "System permissions"))
-    for (title, pane) in [
-      (t("辅助功能", "Accessibility"), "Accessibility"), (t("输入监控", "Input Monitoring"), "ListenEvent"),
+    let controller = s.role != "Client"
+    let access = model.hasAccess
+    let listen = CGPreflightListenEventAccess()
+    func status(_ granted: Bool) -> String {
+      granted ? t("已授权", "Granted") : t("未授权", "Not granted")
+    }
+    let permissions = submenu(
+      menu, t("系统权限", "System permissions") + " · " + status(access && (!controller || listen)))
+    for (title, pane, granted) in [
+      (t("辅助功能", "Accessibility"), "Accessibility", access),
+      (t("输入监控", "Input Monitoring"), "ListenEvent", listen),
     ] {
-      row(permissions, title) {
+      row(permissions, title + " · " + status(granted), checked: granted) {
+        if !granted {
+          if pane == "ListenEvent" {
+            _ = CGRequestListenEventAccess()
+          } else {
+            Desktop.requestAccess(controller: controller)
+          }
+        }
         if let url = URL(
           string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)")
         {

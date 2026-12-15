@@ -2,7 +2,7 @@
 
 基于 [XxMinor/mykvm](https://github.com/XxMinor/mykvm) 逐步改造的独立键鼠共享项目。
 
-目标：局域网通信，不增加额外硬件；macOS 使用 AppKit 系统菜单栏，Windows 使用托盘和 egui 设置窗口；手动切换 Client/Server；保留键鼠共享、配对、屏幕排列和文本/图片剪贴板。
+目标：局域网通信，不增加额外硬件；macOS 使用 AppKit 系统菜单栏，Windows 使用原生托盘菜单；手动切换 Client/Server；保留键鼠共享、配对、屏幕排列和文本/图片剪贴板。
 
 ## 当前状态
 
@@ -32,7 +32,7 @@ M3 已接入已配对设备间的键鼠共享。两端分别选主控端与接�
 | 路径 | 职责 |
 |---|---|
 | [macos](macos/Package.swift) | 独立 SwiftPM 工程，AppKit 系统菜单、Network.framework 和 CoreGraphics |
-| [windows](windows/Cargo.toml) | Rust 托盘与 egui 设置窗口，crates/core 和 crates/platform 实现通信及键鼠控制 |
+| [windows](windows/Cargo.toml) | Rust 原生托盘菜单，crates/core 和 crates/platform 实现通信及键鼠控制 |
 | [protocol](protocol/README.md) | 局域网 v1 协议、Swift 与 Windows 核心互通测试 |
 
 ## 开发验证
@@ -50,9 +50,13 @@ macos/.build/release/MouseKeyboard
 
 设备名称默认使用系统主机名，最多 32 个字符。旧版默认名「本机」和「Mac」会在升级后自动替换。通过「更改设备名…」手动命名后，名称不再跟随主机名变化。
 
+主控端可在「屏幕对齐」选择左右边的上对齐、下对齐或上下边的左对齐、右对齐。对齐后只能从两块屏幕重叠的边段穿越。默认按比例映射整条边。
+
+Mac 的「系统权限」显示当前进程的授权状态。点击缺失项申请权限，授权后重新打开菜单并启用共享。
+
 点击键盘图标，在菜单内选择角色、改名和设置语言。先在一端允许配对，另一端刷新选择设备或输入 IPv4 地址和可选端口。两边核对短码后确认，主控端选择共享边缘，两端启用共享。菜单展开期间暂停输入，收起后恢复。主控端可用 Control + Option + Esc 紧急暂停。
 
-`macos/.build/release/MouseKeyboard --menu-smoke` 在交互桌面执行 20 次菜单开关，不启动网络。打包使用 `bash packaging/macos.sh 0.3.0 "$(uname -m)"`，版本与根 Cargo.toml 保持一致。详见[原生菜单栏验收](docs/maintenance/006-原生菜单栏.md)。
+`macos/.build/release/MouseKeyboard --menu-smoke` 在交互桌面执行 20 次菜单开关，不启动网络。打包使用 `bash packaging/macos.sh 0.3.1 "$(uname -m)"`，版本与根 Cargo.toml 保持一致。详见[原生菜单栏验收](docs/maintenance/006-原生菜单栏.md)。
 
 新安装使用钥匙串保存私钥。旧版 Mac 从原有配置目录读取身份和配对，保留旧私钥文件。新身份恢复需要原钥匙串，仅复制 JSON 文件无法恢复。macOS 13 及以上的应用包可在菜单设置登录启动。
 
@@ -70,13 +74,7 @@ cargo build --workspace --release --locked
 
 `cargo run -p mouse-keyboard --release --locked` 无窗启动，从系统托盘打开设置或退出。关闭设置后后台继续运行。
 
-可在交互式桌面手动运行原生生命周期 smoke：
-
-```sh
-cargo run -p mouse-keyboard --example lifecycle_smoke --release --locked
-```
-
-该程序复用生产 Host，自动注入三页打开和 20 次关闭事件后退出；实际菜单点击仍需平台操作验收。测试覆盖 app 生命周期、配置持久化以及本机 UDP/QUIC 双端配对。实机范围见 M2 验证记录。egui 依赖只存在于 Windows 应用；系统中文字体只读加载，不随程序分发。
+在 Windows 交互桌面运行 `cargo run -p mouse-keyboard --release --locked -- --menu-smoke` 可验证原生菜单连续开关 20 次。
 
 ### 跨语言验证
 

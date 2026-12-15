@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     discovery::{self, local_ip, Candidate, Device, Packet, Seen},
-    input::{Edge, InputPlatform, Layout, Screen},
+    input::{Alignment, Edge, InputPlatform, Layout, Screen},
     pairing::{self, Invitation, Target},
     sharing::{Desired, Focus, Sharing, SharingState},
     store::{fingerprint, valid_name, Config, Identity, Store},
@@ -28,6 +28,7 @@ pub enum Command {
     Rename(String),
     SetRole(Role),
     SetEdge(Edge),
+    SetAlignment(Alignment),
     SetTarget(Uuid),
     SavePorts(Ports),
     CheckPorts,
@@ -50,14 +51,21 @@ pub struct Ports {
 
 impl Default for Ports {
     fn default() -> Self {
-        Self { discovery: discovery::PORT, pairing: pairing::PORT, input: 47835 }
+        Self {
+            discovery: discovery::PORT,
+            pairing: pairing::PORT,
+            input: 47835,
+        }
     }
 }
 
 impl Ports {
     pub fn valid(self) -> bool {
-        self.discovery >= 1024 && self.pairing >= 1024 && self.input >= 1024
-            && self.discovery != self.pairing && self.discovery != self.input
+        self.discovery >= 1024
+            && self.pairing >= 1024
+            && self.input >= 1024
+            && self.discovery != self.pairing
+            && self.discovery != self.input
             && self.pairing != self.input
     }
 }
@@ -178,12 +186,7 @@ impl Runtime {
                             let identity = Arc::new(identity);
                             let sharing = platform
                                 .map(|platform| {
-                                    Sharing::start(
-                                        platform,
-                                        identity.clone(),
-                                        ip,
-                                        focus_rx,
-                                    )
+                                    Sharing::start(platform, identity.clone(), ip, focus_rx)
                                 })
                                 .transpose()?;
                             let mut state =
@@ -219,17 +222,26 @@ impl Runtime {
         self.queue(command, None)
     }
 
-    pub fn submit(&self, command: Command) -> std::result::Result<response::Receiver<CommandResult>, &'static str> {
+    pub fn submit(
+        &self,
+        command: Command,
+    ) -> std::result::Result<response::Receiver<CommandResult>, &'static str> {
         let (tx, rx) = response::channel();
         self.queue(command, Some(tx))?;
         Ok(rx)
     }
 
-    fn queue(&self, command: Command, completion: Option<response::Sender<CommandResult>>) -> std::result::Result<(), &'static str> {
-        self.commands.try_send((command, completion)).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => "操作繁忙，请稍后重试。",
-            mpsc::error::TrySendError::Closed(_) => "后台服务已停止。",
-        })
+    fn queue(
+        &self,
+        command: Command,
+        completion: Option<response::Sender<CommandResult>>,
+    ) -> std::result::Result<(), &'static str> {
+        self.commands
+            .try_send((command, completion))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => "操作繁忙，请稍后重试。",
+                mpsc::error::TrySendError::Closed(_) => "后台服务已停止。",
+            })
     }
 }
 
@@ -291,7 +303,11 @@ impl Worker {
         let (ip, mut discovery_port, mut port) = ports;
         let udp = bind_discovery(ip, discovery_port);
         if discovery_port == 0 {
-            discovery_port = udp.as_ref().map_err(|error| error.to_string())?.local_addr()?.port();
+            discovery_port = udp
+                .as_ref()
+                .map_err(|error| error.to_string())?
+                .local_addr()?
+                .port();
         }
         // Test runtimes ask the OS for a distinct pairing port.
         let endpoint = if port == 0 {
@@ -342,11 +358,17 @@ impl Worker {
         }
         for (port, owned) in [
             (self.port, self.endpoint.is_some()),
-            (self.config.input_port, self.input_port() == Some(self.config.input_port)),
+            (
+                self.config.input_port,
+                self.input_port() == Some(self.config.input_port),
+            ),
         ] {
             if !owned {
                 if let Err(error) = ProbeSocket::bind(SocketAddrV4::new(self.ip, port)) {
-                    self.port_issues.push(PortIssue { port, reason: error.to_string() });
+                    self.port_issues.push(PortIssue {
+                        port,
+                        reason: error.to_string(),
+                    });
                 }
             }
         }
@@ -541,7 +563,9 @@ impl Worker {
     }
 
     async fn scan(&mut self) -> Result<()> {
-        let Some(socket) = &self.udp else { return Ok(()) };
+        let Some(socket) = &self.udp else {
+            return Ok(());
+        };
         let query = Packet::encode(self.device(), self.port, self.input_port(), true);
         self.addresses.clear();
         let mut broadcasts = Vec::new();
@@ -563,7 +587,8 @@ impl Worker {
         let mut sent = false;
         let mut error = None;
         for destination in broadcasts {
-            let result = socket.send_to(&query, SocketAddrV4::new(destination, self.discovery_port))
+            let result = socket
+                .send_to(&query, SocketAddrV4::new(destination, self.discovery_port))
                 .await;
             match result {
                 Ok(_) => sent = true,
@@ -594,15 +619,23 @@ impl Worker {
 
     async fn save_ports(&mut self, ports: Ports) -> Result<()> {
         if !ports.valid() {
-            return Err(self.text(
-                "请输入三个不同的端口号（1024–65535）",
-                "Use three distinct ports from 1024 to 65535",
-            ).into());
+            return Err(self
+                .text(
+                    "请输入三个不同的端口号（1024–65535）",
+                    "Use three distinct ports from 1024 to 65535",
+                )
+                .into());
         }
-        let current = Ports { discovery: self.discovery_port, pairing: self.port, input: self.config.input_port };
+        let current = Ports {
+            discovery: self.discovery_port,
+            pairing: self.port,
+            input: self.config.input_port,
+        };
         let replacement = if self.udp.is_none() || current.discovery != ports.discovery {
-            Some(bind_discovery(self.ip, ports.discovery)
-                .map_err(|error| self.port_error(ports.discovery, error))?)
+            Some(
+                bind_discovery(self.ip, ports.discovery)
+                    .map_err(|error| self.port_error(ports.discovery, error))?,
+            )
         } else {
             None
         };
@@ -638,7 +671,11 @@ impl Worker {
     }
 
     fn text<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
-        if self.config.language == Language::English { en } else { zh }
+        if self.config.language == Language::English {
+            en
+        } else {
+            zh
+        }
     }
 
     fn port_error(&self, port: u16, error: impl std::fmt::Display) -> String {
@@ -661,7 +698,9 @@ impl Worker {
             Command::Rename(name) => {
                 let name = name.trim();
                 if !valid_name(name) {
-                    return Err(self.text("名称须为 1–32 个字符", "Use 1–32 characters").into());
+                    return Err(self
+                        .text("名称须为 1–32 个字符", "Use 1–32 characters")
+                        .into());
                 }
                 let mut config = self.config.clone();
                 config.name = name.into();
@@ -706,19 +745,26 @@ impl Worker {
                         return Err("请先选择本机角色。".into());
                     }
                     if self.selected_peer().is_none() {
-                        return Err(self.text("请先配对并选择设备", "Pair and select a device first").into());
+                        return Err(self
+                            .text("请先配对并选择设备", "Pair and select a device first")
+                            .into());
                     }
                     self.sharing_enabled = true;
                 }
             }
-            Command::SetEdge(_) | Command::SetTarget(_) => {
+            Command::SetAlignment(_) | Command::SetEdge(_) | Command::SetTarget(_) => {
                 let mut config = self.config.clone();
                 match command {
+                    Command::SetAlignment(alignment) => config.layout.alignment = alignment,
                     Command::SetEdge(edge) => config.layout.edge = edge,
                     Command::SetTarget(id) if config.peers.iter().any(|peer| peer.id == id) => {
                         config.layout.target = Some(id);
                     }
-                    _ => return Err(self.text("请先配对目标设备", "Pair the target device first").into()),
+                    _ => {
+                        return Err(self
+                            .text("请先配对目标设备", "Pair the target device first")
+                            .into())
+                    }
                 }
                 let enabled = self.sharing_enabled;
                 self.stop_sharing().await?;
@@ -734,8 +780,10 @@ impl Worker {
             Command::Arm => {
                 self.ensure_pairable()?;
                 if self.endpoint.is_none() {
-                    self.endpoint = Some(pairing::endpoint(&self.identity, SocketAddrV4::new(self.ip, self.port))
-                        .map_err(|error| self.port_error(self.port, error))?);
+                    self.endpoint = Some(
+                        pairing::endpoint(&self.identity, SocketAddrV4::new(self.ip, self.port))
+                            .map_err(|error| self.port_error(self.port, error))?,
+                    );
                 }
                 self.armed_until = Some(Instant::now() + pairing::TIMEOUT);
                 self.pairing = Pairing::Listening;
@@ -743,10 +791,12 @@ impl Worker {
             Command::Pair(addr, id) => {
                 self.ensure_pairable()?;
                 if !local_ip(*addr.ip()) || addr.port() < 1024 {
-                    return Err(self.text(
-                        "请输入本地 IPv4 地址和可选端口",
-                        "Enter a LAN IPv4 address and optional port",
-                    ).into());
+                    return Err(self
+                        .text(
+                            "请输入本地 IPv4 地址和可选端口",
+                            "Enter a LAN IPv4 address and optional port",
+                        )
+                        .into());
                 }
                 let endpoint = pairing::endpoint(&self.identity, SocketAddrV4::new(self.ip, 0))?;
                 self.begin(Target::Outbound(endpoint, addr, id), events);
@@ -760,7 +810,11 @@ impl Worker {
                     decision
                         .send(approve)
                         .map_err(|_| "配对已结束，请重新发起。")?;
-                    self.pairing = if approve { Pairing::Confirmed { token } } else { Pairing::Idle };
+                    self.pairing = if approve {
+                        Pairing::Confirmed { token }
+                    } else {
+                        Pairing::Idle
+                    };
                 }
             }
             Command::Cancel => self.cancel(),
@@ -785,11 +839,17 @@ impl Worker {
 
     fn selected_peer(&self) -> Option<&Peer> {
         let peers = &self.config.peers;
-        self.config.layout.target
+        self.config
+            .layout
+            .target
             .and_then(|id| peers.iter().find(|peer| peer.id == id))
             .or_else(|| (peers.len() == 1).then(|| &peers[0]))
-            .filter(|peer| matches!((self.config.role, peer.role),
-                (Role::Server, Role::Client) | (Role::Client, Role::Server)))
+            .filter(|peer| {
+                matches!(
+                    (self.config.role, peer.role),
+                    (Role::Server, Role::Client) | (Role::Client, Role::Server)
+                )
+            })
     }
 
     fn refresh_sharing(&mut self) {
@@ -808,6 +868,7 @@ impl Worker {
             enabled: true,
             role: self.config.role,
             edge: self.config.layout.edge,
+            alignment: self.config.layout.alignment,
             input_port: self.config.input_port,
             ..Desired::default()
         };
@@ -888,9 +949,7 @@ mod tests {
 
     fn set_role(runtime: &Runtime, name: &str, role: Role) -> Snapshot {
         wait(runtime, |s| s.ready);
-        runtime
-            .send(Command::Rename(name.into()))
-            .unwrap();
+        runtime.send(Command::Rename(name.into())).unwrap();
         runtime.send(Command::SetRole(role)).unwrap();
         wait(runtime, |s| s.role == role)
     }

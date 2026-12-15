@@ -102,7 +102,9 @@ struct Peer: Codable, Identifiable {
   var id, name, role: String
   var fingerprint: [UInt8]
 }
+enum Alignment: String, Codable { case proportional, start, end }
 struct Layout: Codable {
+  var alignment: Alignment?
   var target: String?
   var edge = "Right"
 }

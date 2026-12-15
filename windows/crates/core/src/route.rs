@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::input::{Button, Capture, Disposition, Edge, Injection, Point, Screen, Size};
+use crate::input::{Alignment, Button, Capture, Disposition, Edge, Injection, Point, Screen, Size};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum Event {
@@ -58,6 +58,7 @@ pub(crate) struct Router {
     local: Screen,
     remote: Size,
     edge: Edge,
+    alignment: Alignment,
     events: Option<mpsc::Sender<Event>>,
     cursor: Option<Point>,
     held: Held,
@@ -67,11 +68,18 @@ pub(crate) struct Router {
 }
 
 impl Router {
-    pub fn new(local: Screen, remote: Size, edge: Edge, events: mpsc::Sender<Event>) -> Self {
+    pub fn new(
+        local: Screen,
+        remote: Size,
+        edge: Edge,
+        alignment: Alignment,
+        events: mpsc::Sender<Event>,
+    ) -> Self {
         Self {
             local,
             remote,
             edge,
+            alignment,
             events: Some(events),
             cursor: None,
             held: Held::default(),
@@ -167,7 +175,15 @@ impl Router {
             {
                 return Disposition::Pass;
             }
-            let anchor = entered(self.edge, relative, self.local.size, self.remote);
+            let Some(anchor) = entered(
+                self.edge,
+                relative,
+                self.local.size,
+                self.remote,
+                self.alignment,
+            ) else {
+                return Disposition::Pass;
+            };
             if !self.send(motion(anchor, self.remote)) {
                 return Disposition::Pass;
             }
@@ -191,12 +207,21 @@ impl Router {
                 let clamped = clamp(proposed, self.remote);
                 // Projection and return follow the entry edge used by MyKVM
                 // input.rs (20e00a8), MIT. Require motion beyond the edge.
-                if returned(self.edge, proposed, self.remote) {
+                if let Some(at) = returned(self.edge, proposed, self.remote)
+                    .then(|| {
+                        entered(
+                            opposite(self.edge),
+                            clamped,
+                            self.remote,
+                            self.local.size,
+                            self.alignment,
+                        )
+                    })
+                    .flatten()
+                {
                     self.cursor = None;
                     self.armed = false;
                     return if self.send(Event::Release) {
-                        let at =
-                            entered(opposite(self.edge), clamped, self.remote, self.local.size);
                         Disposition::Park(global(at, self.local.origin))
                     } else {
                         Disposition::Pass
@@ -270,22 +295,34 @@ fn outward(edge: Edge, at: Point, delta: Point, size: Size) -> bool {
         && at.y <= size.height as i32 + 7
 }
 
-fn entered(edge: Edge, point: Point, old: Size, new: Size) -> Point {
+fn entered(edge: Edge, point: Point, old: Size, new: Size, alignment: Alignment) -> Option<Point> {
     let at = clamp(point, old);
-    let x = i64::from(at.x) * i64::from(new.width - 1) / i64::from(old.width - 1);
-    let y = i64::from(at.y) * i64::from(new.height - 1) / i64::from(old.height - 1);
-    match edge {
+    let (value, source, destination) = match edge {
+        Edge::Left | Edge::Right => (at.y, old.height, new.height),
+        Edge::Top | Edge::Bottom => (at.x, old.width, new.width),
+    };
+    let mapped = match alignment {
+        Alignment::Proportional => {
+            (i64::from(value) * i64::from(destination - 1) / i64::from(source - 1)) as i32
+        }
+        Alignment::Start => value,
+        Alignment::End => value + destination as i32 - source as i32,
+    };
+    if !(0..destination as i32).contains(&mapped) {
+        return None;
+    }
+    Some(match edge {
         Edge::Left => Point {
             x: new.width as i32 - 9,
-            y: y as i32,
+            y: mapped,
         },
-        Edge::Right => Point { x: 8, y: y as i32 },
+        Edge::Right => Point { x: 8, y: mapped },
         Edge::Top => Point {
-            x: x as i32,
+            x: mapped,
             y: new.height as i32 - 9,
         },
-        Edge::Bottom => Point { x: x as i32, y: 8 },
-    }
+        Edge::Bottom => Point { x: mapped, y: 8 },
+    })
 }
 
 fn returned(edge: Edge, position: Point, remote: Size) -> bool {
@@ -441,6 +478,33 @@ mod tests {
     }
 
     #[test]
+    fn alignment_limits_crossing_to_the_shared_segment() {
+        let large = Size {
+            width: 1920,
+            height: 1080,
+        };
+        let small = Size {
+            width: 1280,
+            height: 720,
+        };
+        let at = Point { x: 100, y: 100 };
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            assert!(entered(edge, at, large, small, Alignment::End).is_none());
+            assert!(entered(edge, at, large, small, Alignment::Start).is_some());
+            let back = entered(opposite(edge), at, small, large, Alignment::End).unwrap();
+            let roundtrip = entered(edge, back, large, small, Alignment::End).unwrap();
+            assert_eq!(
+                if matches!(edge, Edge::Left | Edge::Right) {
+                    roundtrip.y
+                } else {
+                    roundtrip.x
+                },
+                100
+            );
+        }
+    }
+
+    #[test]
     fn a_deliberate_edge_crossing_enters_and_returns() {
         for (edge, at, delta) in [
             (Edge::Right, Point { x: 1199, y: 350 }, Point { x: 7, y: 0 }),
@@ -456,6 +520,7 @@ mod tests {
                     height: 1440,
                 },
                 edge,
+                Alignment::Proportional,
                 tx,
             );
             router.set_gate(true);
@@ -517,7 +582,13 @@ mod tests {
     #[test]
     fn overflow_cannot_keep_capturing_local_events() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut router = Router::new(screen(), screen().size, Edge::Right, tx);
+        let mut router = Router::new(
+            screen(),
+            screen().size,
+            Edge::Right,
+            Alignment::Proportional,
+            tx,
+        );
         router.set_gate(true);
         router.captured(Capture::Move {
             at: Point { x: 800, y: 400 },

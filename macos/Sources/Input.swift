@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -6,9 +7,6 @@ struct Point: Equatable {
   func bounded(_ size: Size) -> Point {
     Point(x: min(max(x, 0), size.width - 1), y: min(max(y, 0), size.height - 1))
   }
-  func project(_ from: Size, _ to: Size) -> Point {
-    Point(x: x * (to.width - 1) / (from.width - 1), y: y * (to.height - 1) / (from.height - 1))
-  }
   var cg: CGPoint { CGPoint(x: x, y: y) }
 }
 struct Router {
@@ -16,9 +14,24 @@ struct Router {
   var armed = false
   let edge: String
   let local, remote: Size
+  var alignment: Alignment = .proportional
+  private var horizontal: Bool { edge == "Left" || edge == "Right" }
+
+  private func project(_ point: Point, from: Size, to: Size) -> Point? {
+    let value = horizontal ? point.y : point.x
+    let source = horizontal ? from.height : from.width
+    let destination = horizontal ? to.height : to.width
+    let mapped: Int
+    switch alignment {
+    case .proportional: mapped = value * (destination - 1) / (source - 1)
+    case .start: mapped = value
+    case .end: mapped = value + destination - source
+    }
+    guard (0..<destination).contains(mapped) else { return nil }
+    return horizontal ? Point(x: 0, y: mapped) : Point(x: mapped, y: 0)
+  }
 
   mutating func move(_ at: Point, _ delta: Point, held: Bool) -> (Event?, Point?)? {
-    let horizontal = edge == "Left" || edge == "Right"
     let positive = edge == "Right" || edge == "Bottom"
     var park: Point?
     if let cursor {
@@ -27,10 +40,11 @@ struct Router {
       let coordinate = horizontal ? proposed.x : proposed.y
       let limit = horizontal ? remote.width : remote.height
       let next = proposed.bounded(remote)
-      if positive ? coordinate < 0 : coordinate >= limit {
+      if positive ? coordinate < 0 : coordinate >= limit,
+        var target = project(next, from: remote, to: local)
+      {
         self.cursor = nil
         armed = false
-        var target = next.project(remote, local)
         if horizontal {
           target.x = positive ? local.width - 9 : 8
         } else {
@@ -50,7 +64,7 @@ struct Router {
         horizontal ? (0..<local.height).contains(at.y) : (0..<local.width).contains(at.x),
         positive ? c >= limit - 2 && d > 0 && c - d >= limit - 26 : c <= 1 && d < 0 && c - d <= 25
       else { return nil }
-      var start = at.bounded(local).project(local, remote)
+      guard var start = project(at, from: local, to: remote) else { return nil }
       if horizontal {
         start.x = positive ? 8 : remote.width - 9
       } else {
@@ -91,10 +105,12 @@ final class Desktop {
     let rect = CGDisplayBounds(CGMainDisplayID())
     return Size(width: Int(rect.width), height: Int(rect.height))
   }
-  static func check(_ controller: Bool) throws {
-    if !CGPreflightPostEventAccess() { throw Failure("请在系统设置中允许辅助功能 / Allow Accessibility") }
-    if controller && !CGPreflightListenEventAccess() {
-      throw Failure("请在系统设置中允许输入监控 / Allow Input Monitoring")
+  static func requestAccess(controller: Bool) {
+    if controller {
+      let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+      _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+    } else {
+      _ = CGRequestPostEventAccess()
     }
   }
   func stop() {
@@ -108,14 +124,16 @@ final class Desktop {
     release()
     session = nil
   }
-  func configure(_ current: Session, edge: String) throws {
+  func configure(_ current: Session, layout: Layout) throws {
     if !current.active {
       stop()
       return
     }
     session = current
     guard current.controller, let remote = current.remote else { return }
-    router = Router(edge: edge, local: current.size, remote: remote)
+    router = Router(
+      edge: layout.edge, local: current.size, remote: remote,
+      alignment: layout.alignment ?? .proportional)
     if tap != nil { return }
     let types: [CGEventType] = [
       .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .leftMouseDown,
@@ -130,7 +148,11 @@ final class Desktop {
           let desktop = Unmanaged<Desktop>.fromOpaque(ctx!).takeUnretainedValue()
           return desktop.capture(type, event) ? nil : Unmanaged.passUnretained(event)
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())
-    else { throw Failure("无法开启输入监听") }
+    else {
+      throw Failure(
+        "无法开启输入监听，请检查辅助功能和输入监控后重启应用 / Check Accessibility and Input Monitoring, then reopen the app"
+      )
+    }
     tap = port
     CFRunLoopAddSource(
       CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)

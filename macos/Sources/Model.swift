@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Network
 
 // The network callbacks, menu and event tap share the main dispatch queue.
@@ -21,6 +22,16 @@ final class Model {
   private let desktop = Desktop()
   private var clock: DispatchSourceTimer?
   private var focused = false
+  private(set) var permissionFailure = false
+  var hasAccess: Bool { controller ? AXIsProcessTrusted() : CGPreflightPostEventAccess() }
+
+  func refreshPermissions() {
+    if permissionFailure && hasAccess {
+      permissionFailure = false
+      problem = nil
+      state.status = "off"
+    }
+  }
   private var advertised: UInt16?
   private var armDeadline = 0.0, retry = 0.0, scanAt = 0.0
   private var now: Double { ProcessInfo.processInfo.systemUptime }
@@ -186,7 +197,13 @@ final class Model {
     }
     guard state.enabled else { return }
     do {
-      try Desktop.check(controller)
+      guard hasAccess else {
+        permissionFailure = true
+        throw Failure(
+          state.t(
+            "请为当前应用开启辅助功能，授权后重新启用共享", "Allow Accessibility for this app, then enable sharing again")
+        )
+      }
       if let session, session.size != Desktop.size { throw Failure("显示器已变化，请重新开启共享") }
       if session == nil && inputListener == nil && now >= retry { try connect() }
     } catch {
@@ -211,6 +228,7 @@ final class Model {
   }
 
   func send(_ action: String, _ value: String = "", token: UInt64 = 0) {
+    permissionFailure = false
     problem = nil
     var next = profile
     do {
@@ -228,6 +246,9 @@ final class Model {
           throw Failure(state.t("名称须为 1–32 个字符", "Use 1–32 characters"))
         }
         try commit(next, restart: false)
+      case "alignment":
+        next.layout?.alignment = Alignment(rawValue: value)
+        try commit(next)
       case "edge":
         next.layout?.edge = value
         try commit(next)
@@ -251,6 +272,7 @@ final class Model {
           guard profile.selected != nil else {
             throw Failure(state.t("请先配对并选择设备", "Pair and select a device first"))
           }
+          if !hasAccess { Desktop.requestAccess(controller: controller) }
           state.enabled = true
           retry = 0
           tick()
@@ -433,7 +455,7 @@ final class Model {
     session = s
     s.changed = { [weak self, weak s] in
       guard let self, let s, self.session === s else { return }
-      try self.desktop.configure(s, edge: self.state.layout.edge)
+      try self.desktop.configure(s, layout: self.state.layout)
       self.state.status = s.active ? "connected" : "paused"
       self.state.detail = peer.name
     }

@@ -1,252 +1,223 @@
-use crate::{ui, window};
-use std::sync::{Arc, Mutex};
-
-use crate::lifecycle::{Lifecycle, NativeAction};
-use crate::tray::{Commands, Tray};
-use eframe::egui;
-use winit::{
-    application::ApplicationHandler,
-    event::{DeviceEvent, DeviceId, StartCause, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    window::WindowId,
+use crate::{dialog, startup, tray};
+use mouse_keyboard_core::{Command, Language, Runtime};
+use std::{io, ptr};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Shell::{ShellExecuteW, NIN_SELECT},
+        WindowsAndMessaging::*,
+    },
 };
 
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+pub const TRAY_MESSAGE: u32 = WM_APP + 1;
+const SHOW_MENU: u32 = WM_APP + 2;
+const REFRESH: u32 = WM_APP + 3;
+const TASKBAR_READY: u32 = WM_APP + 4;
+pub const SMOKE_TIMER: usize = 1;
+
+pub fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+pub fn t(language: Language, zh: &str, en: &str) -> String {
+    if language == Language::English {
+        en
+    } else {
+        zh
+    }
+    .into()
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut builder = EventLoop::<eframe::UserEvent>::with_user_event();
-    let event_loop = builder.build()?;
-    event_loop.set_control_flow(ControlFlow::Wait);
-    let mut host = create_host(&event_loop, true)?;
-    event_loop.run_app(&mut host)?;
-    if let Some(error) = host.error {
-        return Err(error.into());
+    if let Err(error) = event_loop() {
+        report(ptr::null_mut(), &error.to_string());
+        return Err(error);
     }
     Ok(())
 }
 
-fn create_host(
-    event_loop: &EventLoop<eframe::UserEvent>,
-    start_runtime: bool,
-) -> std::io::Result<Host> {
-    let state = Arc::new(Mutex::new(Lifecycle::default()));
-    let context = Arc::new(Mutex::new(None::<egui::Context>));
-    let runtime = if start_runtime {
-        let state = state.clone();
-        let context = context.clone();
-        #[cfg(target_os = "windows")]
-        let runtime_proxy = event_loop.create_proxy();
-        Some(Arc::new(mouse_keyboard_core::Runtime::start_with_input(
-            Arc::new(mouse_keyboard_platform::NativeInput::new()),
-            move || {
-                // Refresh native tray labels even before a settings window exists.
-                #[cfg(target_os = "windows")]
-                let _ = runtime_proxy.send_event(eframe::UserEvent::RequestRepaint {
-                    viewport_id: egui::ViewportId::ROOT,
-                    when: std::time::Instant::now(),
-                    cumulative_pass_nr: 0,
-                });
-                if state.lock().unwrap().visible {
-                    if let Some(ctx) = context.lock().unwrap().as_ref() {
-                        ctx.request_repaint();
-                    }
-                }
-            },
-        )?))
-    } else {
-        None
+fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
+    let smoke = std::env::args().any(|arg| arg == "--menu-smoke");
+    let instance = unsafe { GetModuleHandleW(ptr::null()) };
+    let class_name = wide("MouseKeyboardTrayWindow");
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance,
+        lpszClassName: class_name.as_ptr(),
+        ..Default::default()
     };
-    let commands = Arc::new(Mutex::new(Vec::new()));
-    let viewport = egui::ViewportBuilder::default()
-        .with_title("mouse-keyboard")
-        .with_icon(
-            eframe::icon_data::from_png_bytes(include_bytes!("../../assets/app-icon.png"))
-                .expect("valid embedded icon"),
-        );
-    let viewport = viewport
-        .with_inner_size([820.0, 580.0])
-        .with_min_inner_size([690.0, 460.0]);
-    let ui_runtime = runtime.clone();
-    let ui_state = state.clone();
-    let ui_context = context.clone();
-    // create_native only builds a handler. Delaying resumed keeps native windows,
-    // fonts and the renderer uninitialized until the first configuration request.
-    let gui = eframe::create_native(
-        "mouse-keyboard",
-        eframe::NativeOptions {
-            viewport,
-            renderer: eframe::Renderer::Glow,
-            persist_window: false,
-            ..Default::default()
+    if unsafe { RegisterClassW(&class) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_name.as_ptr(),
+            wide("Mouse Keyboard").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            instance,
+            ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    let _window = Window(hwnd);
+    let mut icon = tray::Icon::new(hwnd, instance)?;
+    if smoke {
+        for _ in 0..20 {
+            let menu = tray::build(&Default::default(), Ok(false), None)?;
+            unsafe { SetTimer(hwnd, SMOKE_TIMER, 60, None) };
+            if menu.track(hwnd, icon.anchor())?.is_some() {
+                return Err(io::Error::other("Menu smoke expected dismissal").into());
+            }
+            unsafe { KillTimer(hwnd, SMOKE_TIMER) };
+        }
+        println!("20 native menu cycles OK");
+        return Ok(());
+    }
+    let window_address = hwnd as usize;
+    let runtime = Runtime::start_with_input(
+        std::sync::Arc::new(mouse_keyboard_platform::NativeInput::new()),
+        move || unsafe {
+            PostMessageW(window_address as HWND, REFRESH, 0, 0);
         },
-        Box::new(move |cc| {
-            let view = ui::Settings::new(&cc.egui_ctx, ui_runtime);
-            *ui_context.lock().unwrap() = Some(cc.egui_ctx.clone());
-            Ok(Box::new(Configuration {
-                state: ui_state,
-                view,
-            }))
-        }),
-        event_loop,
-    );
-    Ok(Host {
-        gui,
-        runtime,
-        state,
-        context,
-        commands,
-        proxy: event_loop.create_proxy(),
-        tray: None,
-        window_id: None,
-        error: None,
-    })
-}
-
-struct Host {
-    gui: eframe::EframeWinitApplication<'static>,
-    runtime: Option<Arc<mouse_keyboard_core::Runtime>>,
-    state: Arc<Mutex<Lifecycle>>,
-    context: Arc<Mutex<Option<egui::Context>>>,
-    commands: Commands,
-    proxy: winit::event_loop::EventLoopProxy<eframe::UserEvent>,
-    tray: Option<Tray>,
-    window_id: Option<WindowId>,
-    error: Option<String>,
-}
-
-impl Host {
-    fn gui_started(&self) -> bool {
-        self.state.lock().unwrap().window_created
-    }
-}
-
-impl ApplicationHandler<eframe::UserEvent> for Host {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.tray.is_none() {
-            match Tray::new(self.proxy.clone(), self.commands.clone()) {
-                Ok(tray) => {
-                    #[cfg(target_os = "windows")]
-                    let mut tray = tray;
-                    #[cfg(target_os = "windows")]
-                    if let Some(runtime) = &self.runtime {
-                        tray.set_language(runtime.snapshot().language);
+    )?;
+    let mut problem = None;
+    let mut message = MSG::default();
+    loop {
+        match unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } {
+            -1 => return Err(io::Error::last_os_error().into()),
+            0 => break,
+            _ => {}
+        }
+        match (message.hwnd, message.message) {
+            (window, SHOW_MENU) if window == hwnd => {
+                let point = POINT {
+                    x: message.wParam as i32,
+                    y: message.lParam as i32,
+                };
+                let _ = runtime.send(Command::CheckPorts);
+                let snapshot = runtime.snapshot();
+                let language = snapshot.language;
+                let menu = tray::build(&snapshot, startup::enabled(), problem.as_deref())?;
+                runtime.set_configuration_focused(true);
+                let action = menu.track(hwnd, point)?;
+                problem = match action {
+                    Some(tray::Action::Quit) => break,
+                    Some(tray::Action::Run(command)) => {
+                        runtime.send(command).err().map(str::to_owned)
                     }
-                    self.tray = Some(tray);
-                }
-                Err(error) => {
-                    let message = format!("Failed to create mouse-keyboard tray: {error}");
-                    ui::report_startup_error(&message);
-                    self.error = Some(message);
-                    event_loop.exit();
-                    return;
-                }
+                    Some(tray::Action::Edit(edit)) => {
+                        dialog::show(hwnd, instance, &runtime, &snapshot, edit)
+                            .err()
+                            .map(|error| error.to_string())
+                    }
+                    Some(tray::Action::Startup(enable)) => {
+                        startup::set(enable).err().map(|error| error.to_string())
+                    }
+                    Some(tray::Action::Firewall) => {
+                        shell(hwnd, language).err().map(|error| error.to_string())
+                    }
+                    None => problem,
+                };
+                runtime.set_configuration_focused(false);
+                let _ = icon.refresh(&runtime.snapshot(), problem.is_some());
             }
-        }
-        if self.gui_started() {
-            self.gui.resumed(event_loop);
-        }
-    }
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: eframe::UserEvent) {
-        #[cfg(target_os = "windows")]
-        if let (Some(tray), Some(runtime)) = (&mut self.tray, &self.runtime) {
-            tray.set_language(runtime.snapshot().language);
-        }
-        let commands = std::mem::take(&mut *self.commands.lock().unwrap());
-        for command in commands {
-            let action = self.state.lock().unwrap().apply(command);
-            match action {
-                NativeAction::Exit => {
-                    event_loop.exit();
-                    return;
-                }
-                NativeAction::CreateWindow => self.gui.resumed(event_loop),
-                NativeAction::Redraw => {
-                    if let Some(ctx) = self.context.lock().unwrap().as_ref() {
-                        window::apply_commands(
-                            ctx,
-                            &mut self.state.lock().unwrap(),
-                            [command],
-                            false,
-                        );
-                    }
-                    // Hidden Windows windows cannot be relied on to receive WM_PAINT.
-                    // Dispatch directly on the event-loop thread instead.
-                    if let Some(id) = self.window_id {
-                        self.gui
-                            .window_event(event_loop, id, WindowEvent::RedrawRequested);
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                NativeAction::ToggleSharing => {
-                    if let Some(runtime) = &self.runtime {
-                        let _ = runtime.send(mouse_keyboard_core::Command::ToggleSharing);
-                    }
-                }
-                NativeAction::None => {}
+            (window, REFRESH) if window == hwnd => {
+                let _ = icon.refresh(&runtime.snapshot(), problem.is_some());
             }
-        }
-        if self.gui_started() {
-            self.gui.user_event(event_loop, event);
-        }
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        self.window_id = Some(id);
-        if let Some(runtime) = &self.runtime {
-            match event {
-                WindowEvent::Focused(focused) => runtime.set_configuration_focused(focused),
-                WindowEvent::CloseRequested | WindowEvent::Destroyed => {
-                    runtime.set_configuration_focused(false)
-                }
-                _ => {}
+            (window, TASKBAR_READY) if window == hwnd => {
+                let _ = icon.register();
+                let _ = icon.refresh(&runtime.snapshot(), problem.is_some());
             }
-        }
-        self.gui.window_event(event_loop, id, event);
-    }
-
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        if self.gui_started() {
-            self.gui.new_events(event_loop, cause);
+            _ => unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            },
         }
     }
+    Ok(())
+}
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gui_started() {
-            self.gui.about_to_wait(event_loop);
-        }
+fn shell(hwnd: HWND, language: Language) -> io::Result<()> {
+    let status = unsafe {
+        ShellExecuteW(
+            hwnd,
+            wide("open").as_ptr(),
+            wide("control.exe").as_ptr(),
+            wide("/name Microsoft.WindowsFirewall").as_ptr(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if status <= 32 {
+        return Err(io::Error::other(t(
+            language,
+            "无法打开 Windows 防火墙",
+            "Could not open Windows Firewall",
+        )));
     }
+    Ok(())
+}
 
-    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
-        if self.gui_started() {
-            self.gui.device_event(event_loop, id, event);
-        }
-    }
+fn report(hwnd: HWND, message: &str) {
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            wide(message).as_ptr(),
+            wide("Mouse Keyboard").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
 
-    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gui_started() {
-            self.gui.suspended(event_loop);
-        }
-    }
+struct Window(HWND);
 
-    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gui_started() {
-            self.gui.exiting(event_loop);
-        }
-        self.runtime.take();
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe { DestroyWindow(self.0) };
     }
 }
 
-struct Configuration {
-    state: Arc<Mutex<Lifecycle>>,
-    view: ui::Settings,
-}
-
-impl eframe::App for Configuration {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let mut state = self.state.lock().unwrap();
-        let close_requested = ctx.input(|input| input.viewport().close_requested());
-        window::apply_commands(ctx, &mut state, [], close_requested);
-        if state.visible {
-            self.view.show(ctx, &mut state.page);
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        TRAY_MESSAGE
+            if matches!(
+                lp as u16 as u32,
+                NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU
+            ) =>
+        {
+            // Version 4 packs the keyboard or mouse activation anchor in wParam.
+            let x = wp as i16 as i32;
+            let y = (wp >> 16) as i16 as i32;
+            PostMessageW(hwnd, SHOW_MENU, x as usize, y as isize);
+            0
         }
+        WM_MEASUREITEM if wp == 0 => tray::measure_error(hwnd, lp),
+        WM_DRAWITEM if wp == 0 => tray::draw_error(lp),
+        WM_TIMER if wp == SMOKE_TIMER => {
+            KillTimer(hwnd, SMOKE_TIMER);
+            EndMenu();
+            0
+        }
+        WM_CLOSE => {
+            PostQuitMessage(0);
+            0
+        }
+        WM_APP..=0xbfff => DefWindowProcW(hwnd, msg, wp, lp),
+        _ if msg >= 0xc000 && msg == RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) => {
+            PostMessageW(hwnd, TASKBAR_READY, 0, 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }

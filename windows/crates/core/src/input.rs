@@ -89,7 +89,18 @@ pub enum Edge {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Alignment {
+    #[default]
+    Proportional,
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
+    #[serde(default)]
+    pub alignment: Alignment,
     pub target: Option<uuid::Uuid>,
     pub edge: Edge,
 }

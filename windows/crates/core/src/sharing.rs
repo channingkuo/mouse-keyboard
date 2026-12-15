@@ -14,7 +14,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    input::{Disposition, Edge, Injection, InputPlatform, Screen, Size},
+    input::{Alignment, Disposition, Edge, Injection, InputPlatform, Screen, Size},
     route::{Event, Receiver, Router},
     share_transport as wire,
     store::Identity,
@@ -52,6 +52,7 @@ pub(crate) struct Desired {
     pub enabled: bool,
     pub role: Role,
     pub edge: Edge,
+    pub alignment: Alignment,
     pub input_port: u16,
     pub target: Option<(Peer, SocketAddrV4)>,
     pub controller: Option<Peer>,
@@ -96,9 +97,7 @@ impl Sharing {
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => {
-                        rt.block_on(run(incoming, platform, identity, ip, focus, &updater))
-                    }
+                    Ok(rt) => rt.block_on(run(incoming, platform, identity, ip, focus, &updater)),
                     Err(error) => updater
                         .update(|report| report.state = SharingState::Failed(error.to_string())),
                 }
@@ -239,6 +238,7 @@ async fn run(
                                 peer,
                                 screen,
                                 edge: desired.edge,
+                                alignment: desired.alignment,
                                 focus: focus.clone(),
                                 reporter,
                             },
@@ -367,6 +367,7 @@ struct Controller<'a> {
     peer: Peer,
     screen: Screen,
     edge: Edge,
+    alignment: Alignment,
     focus: watch::Receiver<Focus>,
     reporter: &'a Reporter,
 }
@@ -381,6 +382,7 @@ async fn control(
         peer,
         screen,
         edge,
+        alignment,
         mut focus,
         reporter,
     } = controller;
@@ -398,7 +400,13 @@ async fn control(
         return Err("接收端身份或主屏参数不匹配。".into());
     }
     let (tx, mut outgoing) = mpsc::channel(64);
-    let router = Arc::new(Mutex::new(Router::new(screen.clone(), size, edge, tx)));
+    let router = Arc::new(Mutex::new(Router::new(
+        screen.clone(),
+        size,
+        edge,
+        alignment,
+        tx,
+    )));
     let router_for_hook = router.clone();
     let focus_for_hook = focus.clone();
     let gate_revision = Arc::new(std::sync::atomic::AtomicU64::new(focus.borrow().revision));
@@ -622,8 +630,13 @@ mod tests {
         let fake = Arc::new(FakeInput::default());
         *fake.refuse_ups.lock().unwrap() = 2;
         let (_focus, focus_rx) = watch::channel(Focus::default());
-        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-        let service = Sharing::start(fake.clone(), receiver.clone(), addr, focus_rx).unwrap();
+        let service = Sharing::start(
+            fake.clone(),
+            receiver.clone(),
+            Ipv4Addr::LOCALHOST,
+            focus_rx,
+        )
+        .unwrap();
         service.update(Desired {
             enabled: true,
             role: Role::Client,
@@ -648,7 +661,7 @@ mod tests {
         let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
         let mut session = wire::dial(
             &controller,
-            addr,
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
             target,
             fingerprint(receiver.cert().as_ref()),
         )
