@@ -1,6 +1,9 @@
+//! Native tray menu, mirroring `macos/Sources/SharingMenu.swift` row for row.
+
 use crate::{
-    desktop::{t, wide, TRAY_MESSAGE},
-    dialog::Editor,
+    desktop::{t, wide},
+    editor::Editor,
+    permissions,
 };
 use mouse_keyboard_core::{
     input::{Alignment, Edge},
@@ -8,11 +11,10 @@ use mouse_keyboard_core::{
 };
 use std::{io, mem::size_of, ptr};
 use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, POINT, RECT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::*,
     UI::{
         Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU},
-        Shell::*,
         WindowsAndMessaging::*,
     },
 };
@@ -23,119 +25,6 @@ pub enum Action {
     Startup(bool),
     Firewall,
     Quit,
-}
-
-pub struct Icon {
-    data: NOTIFYICONDATAW,
-    normal: HICON,
-    enabled: HICON,
-    attention: HICON,
-}
-
-impl Icon {
-    pub fn new(hwnd: HWND, instance: HINSTANCE) -> io::Result<Self> {
-        let normal = unsafe {
-            LoadImageW(
-                instance,
-                ptr::without_provenance(1),
-                IMAGE_ICON,
-                0,
-                0,
-                LR_DEFAULTSIZE | LR_SHARED,
-            )
-        };
-        if normal.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let enabled = unsafe { LoadIconW(ptr::null_mut(), IDI_INFORMATION) };
-        let attention = unsafe { LoadIconW(ptr::null_mut(), IDI_WARNING) };
-        let mut data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
-            uCallbackMessage: TRAY_MESSAGE,
-            hIcon: normal,
-            ..Default::default()
-        };
-        for (dest, unit) in data.szTip.iter_mut().zip("Mouse Keyboard".encode_utf16()) {
-            *dest = unit;
-        }
-        let mut icon = Self {
-            data,
-            normal,
-            enabled,
-            attention,
-        };
-        icon.register()?;
-        Ok(icon)
-    }
-
-    pub fn register(&mut self) -> io::Result<()> {
-        if unsafe { Shell_NotifyIconW(NIM_ADD, &self.data) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        self.data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &self.data) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    pub fn anchor(&self) -> POINT {
-        let mut rect = RECT::default();
-        let identity = NOTIFYICONIDENTIFIER {
-            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
-            hWnd: self.data.hWnd,
-            uID: self.data.uID,
-            ..Default::default()
-        };
-        if unsafe { Shell_NotifyIconGetRect(&identity, &mut rect) } >= 0 {
-            return POINT {
-                x: rect.left,
-                y: rect.top,
-            };
-        }
-        let mut point = POINT::default();
-        unsafe { GetCursorPos(&mut point) };
-        point
-    }
-
-    pub fn refresh(&mut self, snapshot: &Snapshot, problem: bool) -> io::Result<()> {
-        let attention = problem
-            || snapshot.error.is_some()
-            || !snapshot.port_issues.is_empty()
-            || matches!(snapshot.pairing, Pairing::Compare { .. })
-            || matches!(snapshot.sharing_state, SharingState::Failed(_));
-        let symbol = if attention {
-            self.attention
-        } else if snapshot.sharing_enabled {
-            self.enabled
-        } else {
-            self.normal
-        };
-        let mut tip = [0; 128];
-        for (dest, unit) in tip[..127]
-            .iter_mut()
-            .zip(format!("Mouse Keyboard · {}", summary(snapshot)).encode_utf16())
-        {
-            *dest = unit;
-        }
-        if self.data.hIcon != symbol || self.data.szTip != tip {
-            self.data.hIcon = symbol;
-            self.data.szTip = tip;
-            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Icon {
-    fn drop(&mut self) {
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data) };
-    }
 }
 
 pub struct Menu {
@@ -163,6 +52,13 @@ impl Drop for Popup {
     }
 }
 
+fn add(parent: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: *const u16) -> io::Result<()> {
+    if unsafe { AppendMenuW(parent, flags, id, text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Menu {
     fn row(
         &mut self,
@@ -183,10 +79,54 @@ impl Menu {
         )
     }
 
+    fn label(&mut self, parent: HMENU, title: &str) -> io::Result<()> {
+        add(
+            parent,
+            MF_STRING | MF_GRAYED,
+            0,
+            wide(&title.replace('&', "&&")).as_ptr(),
+        )
+    }
+
+    /// Owner-drawn so a long diagnostic can wrap and stay readable.
     fn error(&mut self, parent: HMENU, message: &str) -> io::Result<()> {
         self.errors.push(wide(message));
         let text = self.errors.last().unwrap().as_ptr();
         add(parent, MF_OWNERDRAW | MF_GRAYED, 0, text)
+    }
+
+    fn separator(&mut self, parent: HMENU) -> io::Result<()> {
+        add(parent, MF_SEPARATOR, 0, ptr::null())
+    }
+
+    fn submenu(&mut self, parent: HMENU, title: &str, enabled: bool) -> io::Result<HMENU> {
+        let child = Popup::new()?;
+        let flags = MF_POPUP | if enabled { 0 } else { MF_GRAYED };
+        add(
+            parent,
+            flags,
+            child.0 as usize,
+            wide(&title.replace('&', "&&")).as_ptr(),
+        )?;
+        let raw = child.0;
+        std::mem::forget(child); // DestroyMenu on the root recursively frees its children.
+        Ok(raw)
+    }
+
+    /// A submenu of checked options, matching `SharingMenu.choice` on macOS.
+    fn choice<T: Copy + PartialEq>(
+        &mut self,
+        parent: HMENU,
+        title: &str,
+        enabled: bool,
+        current: T,
+        options: Vec<(T, String, Command)>,
+    ) -> io::Result<()> {
+        let child = self.submenu(parent, title, enabled)?;
+        for (value, text, command) in options {
+            self.row(child, &text, value == current, true, Action::Run(command))?;
+        }
+        Ok(())
     }
 
     pub fn track(mut self, hwnd: HWND, point: POINT) -> io::Result<Option<Action>> {
@@ -213,41 +153,7 @@ impl Menu {
     }
 }
 
-fn add(parent: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: *const u16) -> io::Result<()> {
-    if unsafe { AppendMenuW(parent, flags, id, text) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn label(parent: HMENU, title: &str) -> io::Result<()> {
-    add(
-        parent,
-        MF_STRING | MF_GRAYED,
-        0,
-        wide(&title.replace('&', "&&")).as_ptr(),
-    )
-}
-
-fn separator(parent: HMENU) -> io::Result<()> {
-    add(parent, MF_SEPARATOR, 0, ptr::null())
-}
-
-fn submenu(parent: HMENU, title: &str, enabled: bool) -> io::Result<HMENU> {
-    let child = Popup::new()?;
-    let flags = MF_POPUP | if enabled { 0 } else { MF_GRAYED };
-    add(
-        parent,
-        flags,
-        child.0 as usize,
-        wide(&title.replace('&', "&&")).as_ptr(),
-    )?;
-    let raw = child.0;
-    std::mem::forget(child); // DestroyMenu on the root recursively frees its children.
-    Ok(raw)
-}
-
-fn summary(s: &Snapshot) -> String {
+pub fn summary(s: &Snapshot) -> String {
     let (zh, en) = if !s.ready {
         ("服务未就绪", "Service unavailable")
     } else {
@@ -290,11 +196,19 @@ pub fn build(s: &Snapshot, startup: io::Result<bool>, problem: Option<&str>) -> 
         actions: Vec::new(),
         errors: Vec::new(),
     };
+    populate(&mut m, s, startup, problem)?;
+    Ok(m)
+}
+
+fn populate(
+    m: &mut Menu,
+    s: &Snapshot,
+    startup: io::Result<bool>,
+    problem: Option<&str>,
+) -> io::Result<()> {
     let root = m.root.0;
-    let tr = |zh, en| t(s.language, zh, en);
-    let port_labels = port_labels(s.language);
-    let port_values = ports(s);
-    label(
+    let tr = |zh: &str, en: &str| t(s.language, zh, en);
+    m.label(
         root,
         if s.name.is_empty() {
             "Mouse Keyboard"
@@ -306,12 +220,143 @@ pub fn build(s: &Snapshot, startup: io::Result<bool>, problem: Option<&str>) -> 
         SharingState::Connected { peer, .. } => format!("{} · {peer}", summary(s)),
         _ => summary(s),
     };
-    label(root, &detail)?;
+    m.label(root, &detail)?;
+    messages(m, s, root, problem)?;
+    m.row(
+        root,
+        &tr("启用键鼠共享", "Enable sharing"),
+        s.sharing_enabled,
+        s.ready && s.role != Role::Unselected,
+        Action::Run(Command::ToggleSharing),
+    )?;
+    m.choice(
+        root,
+        &tr("本机角色", "Role"),
+        s.ready,
+        s.role,
+        vec![
+            (
+                Role::Server,
+                tr("主控端", "Controller"),
+                Command::SetRole(Role::Server),
+            ),
+            (
+                Role::Client,
+                tr("接收端", "Receiver"),
+                Command::SetRole(Role::Client),
+            ),
+        ],
+    )?;
+    if !s.peers.is_empty() {
+        let title = if s.role == Role::Client {
+            tr("授权主控", "Controller")
+        } else {
+            tr("目标设备", "Target")
+        };
+        let selected = s
+            .layout
+            .target
+            .or_else(|| (s.peers.len() == 1).then(|| s.peers[0].id));
+        m.choice(
+            root,
+            &title,
+            s.ready,
+            selected,
+            s.peers
+                .iter()
+                .map(|peer| {
+                    (
+                        Some(peer.id),
+                        peer.name.clone(),
+                        Command::SetTarget(peer.id),
+                    )
+                })
+                .collect(),
+        )?;
+    }
+    if s.role == Role::Server {
+        let side = matches!(s.layout.edge, Edge::Left | Edge::Right);
+        m.choice(
+            root,
+            &tr("共享边缘", "Screen edge"),
+            s.ready,
+            s.layout.edge,
+            vec![
+                (Edge::Left, tr("左侧", "Left"), Command::SetEdge(Edge::Left)),
+                (
+                    Edge::Right,
+                    tr("右侧", "Right"),
+                    Command::SetEdge(Edge::Right),
+                ),
+                (Edge::Top, tr("上方", "Top"), Command::SetEdge(Edge::Top)),
+                (
+                    Edge::Bottom,
+                    tr("下方", "Bottom"),
+                    Command::SetEdge(Edge::Bottom),
+                ),
+            ],
+        )?;
+        m.choice(
+            root,
+            &tr("屏幕对齐", "Screen alignment"),
+            s.ready,
+            s.layout.alignment,
+            vec![
+                (
+                    Alignment::Proportional,
+                    tr("按比例", "Proportional"),
+                    Command::SetAlignment(Alignment::Proportional),
+                ),
+                (
+                    Alignment::Start,
+                    if side {
+                        tr("上对齐", "Top")
+                    } else {
+                        tr("左对齐", "Left")
+                    },
+                    Command::SetAlignment(Alignment::Start),
+                ),
+                (
+                    Alignment::End,
+                    if side {
+                        tr("下对齐", "Bottom")
+                    } else {
+                        tr("右对齐", "Right")
+                    },
+                    Command::SetAlignment(Alignment::End),
+                ),
+            ],
+        )?;
+        if s.sharing_enabled {
+            m.label(
+                root,
+                &tr("紧急暂停  Ctrl+Alt+Esc", "Emergency pause  Ctrl+Alt+Esc"),
+            )?;
+        }
+    }
+    m.separator(root)?;
+    connections(m, root, s)?;
+    m.separator(root)?;
+    preferences(m, root, s, startup)?;
+    m.separator(root)?;
+    m.row(
+        root,
+        &tr("退出 Mouse Keyboard", "Quit Mouse Keyboard"),
+        false,
+        true,
+        Action::Quit,
+    )?;
+    Ok(())
+}
+
+fn messages(m: &mut Menu, s: &Snapshot, root: HMENU, problem: Option<&str>) -> io::Result<()> {
+    let labels = port_labels(s.language);
+    let values = ports(s);
     for issue in &s.port_issues {
-        let label = port_values
+        let label = values
             .iter()
             .position(|&port| port == issue.port)
-            .map_or("UDP", |i| port_labels[i].as_str());
+            .map_or("UDP".to_owned(), |index| labels[index].clone());
         m.error(
             root,
             &format!("{label} UDP {} · {}", issue.port, issue.reason),
@@ -323,191 +368,20 @@ pub fn build(s: &Snapshot, startup: io::Result<bool>, problem: Option<&str>) -> 
     for error in s.error.as_deref().into_iter().chain(problem) {
         m.error(root, error)?;
     }
-    m.row(
-        root,
-        &tr("启用键鼠共享", "Enable sharing"),
-        s.sharing_enabled,
-        s.ready && s.role != Role::Unselected,
-        Action::Run(Command::ToggleSharing),
-    )?;
-    let role = submenu(root, &tr("本机角色", "Role"), s.ready)?;
-    for (value, title) in [
-        (Role::Server, tr("主控端", "Controller")),
-        (Role::Client, tr("接收端", "Receiver")),
-    ] {
-        m.row(
-            role,
-            &title,
-            value == s.role,
-            true,
-            Action::Run(Command::SetRole(value)),
-        )?;
-    }
-    if !s.peers.is_empty() {
-        let title = if s.role == Role::Client {
-            tr("授权主控", "Controller")
-        } else {
-            tr("目标设备", "Target")
-        };
-        let target = submenu(root, &title, s.ready)?;
-        let selected = s
-            .layout
-            .target
-            .or_else(|| (s.peers.len() == 1).then(|| s.peers[0].id));
-        for peer in &s.peers {
-            m.row(
-                target,
-                &peer.name,
-                selected == Some(peer.id),
-                true,
-                Action::Run(Command::SetTarget(peer.id)),
-            )?;
-        }
-    }
-    if s.role == Role::Server {
-        let edge = submenu(root, &tr("共享边缘", "Screen edge"), s.ready)?;
-        for (value, title) in [
-            (Edge::Left, tr("左侧", "Left")),
-            (Edge::Right, tr("右侧", "Right")),
-            (Edge::Top, tr("上方", "Top")),
-            (Edge::Bottom, tr("下方", "Bottom")),
-        ] {
-            m.row(
-                edge,
-                &title,
-                value == s.layout.edge,
-                true,
-                Action::Run(Command::SetEdge(value)),
-            )?;
-        }
-        let align = submenu(root, &tr("屏幕对齐", "Screen alignment"), s.ready)?;
-        let side = matches!(s.layout.edge, Edge::Left | Edge::Right);
-        for (value, title) in [
-            (Alignment::Proportional, tr("按比例", "Proportional")),
-            (
-                Alignment::Start,
-                if side {
-                    tr("上对齐", "Top")
-                } else {
-                    tr("左对齐", "Left")
-                },
-            ),
-            (
-                Alignment::End,
-                if side {
-                    tr("下对齐", "Bottom")
-                } else {
-                    tr("右对齐", "Right")
-                },
-            ),
-        ] {
-            m.row(
-                align,
-                &title,
-                value == s.layout.alignment,
-                true,
-                Action::Run(Command::SetAlignment(value)),
-            )?;
-        }
-        if s.sharing_enabled {
-            label(
-                root,
-                &tr("紧急暂停  Ctrl+Alt+Esc", "Emergency pause  Ctrl+Alt+Esc"),
-            )?;
-        }
-    }
-    separator(root)?;
-    connections(&mut m, root, s)?;
-    separator(root)?;
-    label(root, &tr("偏好设置", "Preferences"))?;
-    let port_line = port_labels
-        .iter()
-        .zip(port_values)
-        .map(|(label, number)| format!("{label} {number}"))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    label(root, &port_line)?;
-    m.row(
-        root,
-        &tr("修改默认端口…", "Change default ports…"),
-        false,
-        s.can_configure,
-        Action::Edit(Editor::Ports),
-    )?;
-    m.row(
-        root,
-        &tr("更改设备名…", "Rename device…"),
-        false,
-        s.ready,
-        Action::Edit(Editor::Name),
-    )?;
-    let language = submenu(root, &tr("语言", "Language"), s.ready)?;
-    for (value, title) in [
-        (Language::Chinese, "简体中文"),
-        (Language::English, "English"),
-    ] {
-        m.row(
-            language,
-            title,
-            value == s.language,
-            true,
-            Action::Run(Command::SaveLanguage(value)),
-        )?;
-    }
-    let permissions = submenu(root, &tr("系统权限", "System permissions"), true)?;
-    m.row(
-        permissions,
-        &tr("Windows 防火墙", "Windows Firewall"),
-        false,
-        true,
-        Action::Firewall,
-    )?;
-    match startup {
-        Ok(enabled) => m.row(
-            root,
-            &tr("登录时启动", "Open at login"),
-            enabled,
-            true,
-            Action::Startup(!enabled),
-        )?,
-        Err(error) => m.error(
-            root,
-            &format!("{} · {error}", tr("登录时启动", "Open at login")),
-        )?,
-    }
-    if let Some(screen) = &s.screen {
-        label(
-            root,
-            &format!(
-                "{}  {} × {}",
-                tr("主屏幕", "Main display"),
-                screen.size.width,
-                screen.size.height
-            ),
-        )?;
-    }
-    separator(root)?;
-    m.row(
-        root,
-        &tr("退出 Mouse Keyboard", "Quit Mouse Keyboard"),
-        false,
-        true,
-        Action::Quit,
-    )?;
-    Ok(m)
+    Ok(())
 }
 
 fn connections(m: &mut Menu, root: HMENU, s: &Snapshot) -> io::Result<()> {
-    let tr = |zh, en| t(s.language, zh, en);
-    label(root, &tr("设备与配对", "Devices & Pairing"))?;
+    let tr = |zh: &str, en: &str| t(s.language, zh, en);
+    m.label(root, &tr("设备与配对", "Devices & Pairing"))?;
     for address in &s.addresses {
-        label(root, &format!("{address}:{}", s.port))?;
+        m.label(root, &format!("{address}:{}", s.port))?;
     }
     if !s.ready {
         return Ok(());
     }
     if s.role == Role::Unselected {
-        label(root, &tr("请先选择本机角色", "Select a role first"))?;
+        m.label(root, &tr("请先选择本机角色", "Select a role first"))?;
     } else {
         match &s.pairing {
             Pairing::Idle => {
@@ -545,7 +419,7 @@ fn connections(m: &mut Menu, root: HMENU, s: &Snapshot) -> io::Result<()> {
                 )?;
             }
             Pairing::Compare { token, name, code } => {
-                label(root, &format!("{name} · {code}"))?;
+                m.label(root, &format!("{name} · {code}"))?;
                 for (approve, title) in [
                     (true, tr("两端短码一致，确认配对", "Codes match · Approve")),
                     (false, tr("拒绝", "Reject")),
@@ -568,7 +442,7 @@ fn connections(m: &mut Menu, root: HMENU, s: &Snapshot) -> io::Result<()> {
                     Pairing::Confirmed { .. } => tr("等待对方确认…", "Waiting for approval…"),
                     _ => tr("正在连接…", "Connecting…"),
                 };
-                label(root, &text)?;
+                m.label(root, &text)?;
                 m.row(
                     root,
                     &tr("取消配对请求", "Cancel pairing"),
@@ -580,9 +454,9 @@ fn connections(m: &mut Menu, root: HMENU, s: &Snapshot) -> io::Result<()> {
         }
     }
     if !s.peers.is_empty() {
-        let remove = submenu(root, &tr("取消配对", "Unpair"), true)?;
+        let remove = m.submenu(root, &tr("取消配对", "Unpair"), true)?;
         for peer in &s.peers {
-            let confirm = submenu(
+            let confirm = m.submenu(
                 remove,
                 &format!("{} · {:.6}", peer.name, peer.id.to_string()),
                 true,
@@ -595,6 +469,109 @@ fn connections(m: &mut Menu, root: HMENU, s: &Snapshot) -> io::Result<()> {
                 Action::Run(Command::Remove(peer.id)),
             )?;
         }
+    }
+    Ok(())
+}
+
+fn preferences(
+    m: &mut Menu,
+    root: HMENU,
+    s: &Snapshot,
+    startup: io::Result<bool>,
+) -> io::Result<()> {
+    let tr = |zh: &str, en: &str| t(s.language, zh, en);
+    m.label(root, &tr("偏好设置", "Preferences"))?;
+    let port_line = port_labels(s.language)
+        .iter()
+        .zip(ports(s))
+        .map(|(label, number)| format!("{label} {number}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    m.label(root, &port_line)?;
+    m.row(
+        root,
+        &tr("修改默认端口…", "Change default ports…"),
+        false,
+        s.can_configure,
+        Action::Edit(Editor::Ports),
+    )?;
+    m.row(
+        root,
+        &tr("更改设备名…", "Rename device…"),
+        false,
+        s.ready,
+        Action::Edit(Editor::Name),
+    )?;
+    m.choice(
+        root,
+        &tr("语言", "Language"),
+        s.ready,
+        s.language,
+        vec![
+            (
+                Language::Chinese,
+                "简体中文".to_owned(),
+                Command::SaveLanguage(Language::Chinese),
+            ),
+            (
+                Language::English,
+                "English".to_owned(),
+                Command::SaveLanguage(Language::English),
+            ),
+        ],
+    )?;
+    let firewall = permissions::firewall_enabled();
+    let status = |on: bool| {
+        if on {
+            tr("已开启", "On")
+        } else {
+            tr("已关闭", "Off")
+        }
+    };
+    let permissions = m.submenu(
+        root,
+        &format!(
+            "{} · {}",
+            tr("系统权限", "System permissions"),
+            status(firewall)
+        ),
+        true,
+    )?;
+    m.row(
+        permissions,
+        &format!(
+            "{} · {}",
+            tr("Windows 防火墙", "Windows Firewall"),
+            status(firewall)
+        ),
+        firewall,
+        true,
+        Action::Firewall,
+    )?;
+    match startup {
+        Ok(enabled) => m.row(
+            root,
+            &tr("登录时启动", "Open at login"),
+            enabled,
+            true,
+            Action::Startup(!enabled),
+        )?,
+        Err(error) => m.error(
+            root,
+            &format!("{} · {error}", tr("登录时启动", "Open at login")),
+        )?,
+    }
+    if let Some(screen) = &s.screen {
+        let size = screen.logical_size();
+        m.label(
+            root,
+            &format!(
+                "{}  {} × {}",
+                tr("主屏幕", "Main display"),
+                size.width,
+                size.height
+            ),
+        )?;
     }
     Ok(())
 }
