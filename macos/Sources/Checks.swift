@@ -57,6 +57,22 @@ func selfTest() throws {
     precondition(router.move(at, delta, held: false)?.0 != nil)
     let back = router.move(at, Point(x: -10 * dx, y: -10 * dy), held: false)
     precondition(back?.1 != nil && back?.0 == nil && router.cursor == nil)
+
+    // The tap holds the local pointer still, so parking it surfaces as one jump of the
+    // whole park distance on the next hardware move. That must not read as a return.
+    var parked = Router(
+      armed: true, edge: edge, local: size, remote: Size(width: 1280, height: 720))
+    precondition(parked.move(at, delta, held: false)?.1 != nil)
+    let jump = parked.move(
+      Point(x: size.width / 2, y: size.height / 2),
+      Point(x: -950 * dx, y: -950 * dy), held: false)
+    precondition(jump?.0 != nil && jump?.1 == nil && parked.cursor != nil)
+    var returned: Point?
+    for _ in 0..<4 {
+      let step = parked.move(at, Point(x: -3 * dx, y: -3 * dy), held: false)
+      returned = step?.1 ?? returned
+    }
+    precondition(returned != nil && parked.cursor == nil)
   }
   precondition(localIP("192.168.1.2") && !localIP("8.8.8.8"))
 }

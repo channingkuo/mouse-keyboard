@@ -31,10 +31,22 @@ struct Router {
     return horizontal ? Point(x: 0, y: mapped) : Point(x: mapped, y: 0)
   }
 
+  private func encode(_ point: Point) -> Event {
+    .Move(
+      x: UInt16(point.x * 65535 / (remote.width - 1)),
+      y: UInt16(point.y * 65535 / (remote.height - 1)))
+  }
+
   mutating func move(_ at: Point, _ delta: Point, held: Bool) -> (Event?, Point?)? {
     let positive = edge == "Right" || edge == "Bottom"
     var park: Point?
     if let cursor {
+      // Entry already rejects a jump of more than 250 points. Parking the local pointer
+      // can surface as one jump of the whole park distance on the next hardware move, so
+      // hold the remote position instead of reading it as a return.
+      if abs(delta.x) > 250 || abs(delta.y) > 250 {
+        return (encode(cursor), nil)
+      }
       let proposed = Point(
         x: cursor.x + min(2048, max(-2048, delta.x)), y: cursor.y + min(2048, max(-2048, delta.y)))
       let coordinate = horizontal ? proposed.x : proposed.y
@@ -74,11 +86,7 @@ struct Router {
       park = Point(x: local.width / 2, y: local.height / 2)
     }
     guard let cursor else { return nil }
-    return (
-      .Move(
-        x: UInt16(cursor.x * 65535 / (remote.width - 1)),
-        y: UInt16(cursor.y * 65535 / (remote.height - 1))), park
-    )
+    return (encode(cursor), park)
   }
 }
 
@@ -200,7 +208,7 @@ final class Desktop {
         guard let (message, park) = router?.move(at, d, held: !pressed.isEmpty || !held.isEmpty)
         else { return false }
         try session.send(message)
-        if let park { CGWarpMouseCursorPosition(park.cg) }
+        if let park { try parkCursor(park) }
         return session.active
       default:
         guard
@@ -225,6 +233,16 @@ final class Desktop {
     event.flags = flags
     event.setIntegerValueField(.eventSourceUserData, value: marker)
     event.post(tap: .cghidEventTap)
+  }
+  // While remote, this tap holds the local pointer still, so a park has to travel as an
+  // event the tap ignores. Warping alone leaves the following hardware move reporting the
+  // whole park distance as its delta, which the router would read as a return.
+  private func parkCursor(_ point: Point) throws {
+    try post(
+      CGEvent(
+        mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point.cg,
+        mouseButton: .left))
+    CGWarpMouseCursorPosition(point.cg)
   }
   func apply(_ value: Event?) throws {
     guard let value else {
