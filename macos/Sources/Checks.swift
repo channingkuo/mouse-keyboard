@@ -59,6 +59,9 @@ func selfTest() throws {
     guard case .enterRemote(let firstMove)? = router.move(at, delta, held: false) else {
       preconditionFailure("Expected handoff at the configured edge")
     }
+    // Both axes map the 300-point crossing to 199 points on the smaller screen.
+    let entered = router.cursor!
+    precondition((dx != 0 ? entered.y : entered.x) == 199)
 
     // Once the Mac pointer is frozen, subsequent events all report the same location.
     // A large spurious delta must not relinquish control. Normal deltas still move the
@@ -69,11 +72,13 @@ func selfTest() throws {
       preconditionFailure("Expected movement at a fixed local cursor location")
     }
     precondition(nextMove != firstMove)
+    precondition(router.cursor == Point(x: entered.x + dx, y: entered.y + dy))
     guard case .returnToLocal(let back)? = router.move(
       at, Point(x: -10 * dx, y: -10 * dy), held: false)
     else { preconditionFailure("Expected return to the Mac") }
     precondition(dx == 0 ? back.y == (dy > 0 ? size.height - 9 : 8)
                          : back.x == (dx > 0 ? size.width - 9 : 8))
+    precondition((dx != 0 ? back.y : back.x) == 298)
     precondition(router.cursor == nil)
     precondition(router.move(at, delta, held: false) == nil)
     _ = router.move(Point(x: 100, y: 100), Point(x: 1, y: 0), held: false)

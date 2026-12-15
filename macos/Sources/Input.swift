@@ -1,5 +1,6 @@
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 
 struct Point: Equatable {
@@ -110,6 +111,8 @@ final class Desktop {
   private var cursor: CGPoint?
   private var scroll = Point(x: 0, y: 0)
   private var associated = true
+  private var cursorHidden = false
+  private var backgroundCursorEnabled = false
   weak var session: Session?
   var emergency: (() -> Void)?
   static var size: Size {
@@ -133,7 +136,7 @@ final class Desktop {
       held = []
     }
     release()
-    do { try associate(true) } catch { NSLog("%@", error.localizedDescription) }
+    do { try restoreControllerCursor() } catch { NSLog("%@", error.localizedDescription) }
     session = nil
   }
   // Disconnecting the cursor from the mouse freezes the local pointer: every event keeps
@@ -147,6 +150,47 @@ final class Desktop {
     }
     associated = value
   }
+  private func enableBackgroundCursor() throws {
+    guard !backgroundCursorEnabled else { return }
+    // Quartz may report success for a background hide without changing visibility.
+    // Resolve the WindowServer SPI at runtime so an unavailable symbol does not prevent launch.
+    typealias MainConnection = @convention(c) () -> Int32
+    typealias SetProperty = @convention(c) (Int32, Int32, CFString, CFBoolean) -> Int32
+    let defaultScope = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+    guard let main = dlsym(defaultScope, "CGSMainConnectionID"),
+      let property = dlsym(defaultScope, "CGSSetConnectionProperty")
+    else {
+      throw Failure("无法在后台隐藏 Mac 光标 / Background cursor control is unavailable")
+    }
+    let connection = unsafeBitCast(main, to: MainConnection.self)()
+    let result = unsafeBitCast(property, to: SetProperty.self)(
+      connection, connection, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    guard result == 0 else {
+      throw Failure("无法在后台隐藏 Mac 光标 / Could not enable background cursor control (\(result))")
+    }
+    backgroundCursorEnabled = true
+  }
+  private func setCursorHidden(_ value: Bool) throws {
+    // Quartz keeps a hide count. Only undo a hide that this process performed.
+    guard value != cursorHidden else { return }
+    if value { try enableBackgroundCursor() }
+    let display = CGMainDisplayID()
+    let result = value ? CGDisplayHideCursor(display) : CGDisplayShowCursor(display)
+    guard result == .success else {
+      throw Failure("无法切换 Mac 光标显示 / Could not change Mac cursor visibility (\(result.rawValue))")
+    }
+    cursorHidden = value
+  }
+  private func restoreControllerCursor(at: Point? = nil) throws {
+    let warp = at.map { CGWarpMouseCursorPosition($0.cg) } ?? .success
+    // Restore visibility even if warping or reassociating the mouse fails.
+    let association = Result { try associate(true) }
+    try setCursorHidden(false)
+    try association.get()
+    guard warp == .success else {
+      throw Failure("无法恢复 Mac 光标位置 / Could not restore Mac cursor position (\(warp.rawValue))")
+    }
+  }
   func configure(_ current: Session, layout: Layout) throws {
     if !current.active {
       stop()
@@ -155,7 +199,7 @@ final class Desktop {
     session = current
     guard current.controller, let remote = current.remote else { return }
     // A gate update resets the route even when the existing event tap can be reused.
-    try associate(true)
+    try restoreControllerCursor()
     router = Router(
       edge: layout.edge, local: current.size, remote: remote,
       alignment: layout.alignment ?? .proportional)
@@ -229,15 +273,12 @@ final class Desktop {
           // Freeze at the exit edge before sending any input. A center warp here can
           // contaminate the next mouse delta.
           try associate(false)
+          try setCursorHidden(true)
           try session.send(message)
         case .moveRemote(let message):
           try session.send(message)
         case .returnToLocal(let at):
-          let result = CGWarpMouseCursorPosition(at.cg)
-          try associate(true)
-          guard result == .success else {
-            throw Failure("无法恢复 Mac 光标位置 / Could not restore Mac cursor position (\(result.rawValue))")
-          }
+          try restoreControllerCursor(at: at)
           try session.send(nil)
         }
         return session.active

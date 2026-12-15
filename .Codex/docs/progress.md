@@ -1,6 +1,6 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-15（重写英文 README，整理项目文档）。
+最后更新：2026-12-15（修复 macOS 主控跨屏后的光标显示）。
 
 ## 当前状态
 
@@ -9,6 +9,8 @@
 本机 Swift 自检、菜单 20 次开关、Swift 双端及 Swift 和 Windows Rust 核心双向回环、16 项核心测试与 Windows x64 目标 Clippy 通过。ARM 和 Intel 镜像校验通过。本地 Intel 包最低 macOS 13，尚未运行。Windows 安装包、双机键鼠和权限实测待验收。见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。
 
 ## 已完成
+
+- 2026-12-15 M3 光标切换 checkpoint（[#2](https://github.com/channingkuo/mouse-keyboard/issues/2)）。Mac 主控切出时先冻结并隐藏光标，返回前先定位到本机屏幕内，恢复鼠标跟随并显示。暂停、断线和退出共用恢复逻辑。后台探针确认 Quartz 可返回隐藏成功但光标仍可见，因此运行时解析 WindowServer 的后台光标控制接口，并配对每次隐藏与显示。保留默认跨屏落点按边长比例映射，四方向自检覆盖不同屏幕尺寸和接收屏内相对位移。macOS 生产构建和自检、后台隐藏与返回/停止探针、Rust 四项检查、双向 Swift/Rust 及 Swift 双端协议回环通过。Mac 与 Windows 双机联动待实测。
 
 - 2026-12-15 Windows CI 配对端口修复。Windows runner 的语言持久化测试在启用配对时报 UDP 10048。测试运行时原先在改名、切角色或取消配对时释放系统分配的临时端口，随后按旧端口号重新绑定。测试运行时现在保留已绑定的端口，直到退出或显式改配对端口，避免并行测试抢占。回归用例在旧实现失败；修复后 macOS 本机 Rust 四项检查及 5 轮运行时测试通过。Windows CI 待复验。
 
