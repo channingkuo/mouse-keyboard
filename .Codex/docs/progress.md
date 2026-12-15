@@ -1,6 +1,6 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-15。
+最后更新：2026-12-15（Windows 界面按 macOS 版重制）。
 
 ## 当前状态
 
@@ -9,6 +9,8 @@
 本机 Swift 自检、菜单 20 次开关、Swift 双端及 Swift 和 Windows Rust 核心双向回环、16 项核心测试与 Windows x64 目标 Clippy 通过。ARM 和 Intel 镜像校验通过。本地 Intel 包最低 macOS 13，尚未运行。Windows 安装包、双机键鼠和权限实测待验收。见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。
 
 ## 已完成
+
+- Windows 托盘界面按 macOS `SharingMenu` 逐项重制（0.3.3）：三态键盘图标改为设备无关光栅绘制，系统权限子菜单补状态与勾选，编辑对话框改为运行时模板并支持行内错误，主屏尺寸改按逻辑点显示。见 [007](../../docs/maintenance/007-Windows界面按mac版重制.md)。
 
 - M0–M2 独立 workspace、托盘生命周期、配置与设备身份、局域网发现、双端确认配对。
 - 安装包与图标由 0.1.1 发布验证，涵盖 Apple Silicon DMG、Intel DMG、Windows x86_64 EXE 和 SHA256SUMS.txt。
@@ -26,6 +28,7 @@
 
 ## 待办
 
+- Windows 实机验收：三态图标在亮/暗任务栏观感、运行时对话框排版与 Tab 顺序、托盘菜单新状态行、`--menu-smoke` 20 次开关。
 - 物理双机局域网、Windows 桌面、混合 DPI、最低系统及休眠恢复实测。
 - M4–M5 按设计迁移剪贴板、补齐实机矩阵与交付。
 
