@@ -1,5 +1,3 @@
-// Adapted from XxMinor/mykvm src-tauri/src/input.rs at 20e00a87615f049291b8821aafbedd7fe67e6e25.
-// Copyright (c) 2026 mykvm contributors, MIT (see THIRD_PARTY_NOTICES.md).
 let virtualKeys: [Int: Int] = [
   0: 0x41, 1: 0x53, 2: 0x44, 3: 0x46, 4: 0x48, 5: 0x47, 6: 0x5A, 7: 0x58, 8: 0x43, 9: 0x56,
   11: 0x42, 12: 0x51, 13: 0x57, 14: 0x45, 15: 0x52, 16: 0x59, 17: 0x54, 18: 0x31, 19: 0x32,

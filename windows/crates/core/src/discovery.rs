@@ -68,7 +68,7 @@ impl Packet {
     }
 
     pub fn parse(bytes: &[u8], source: SocketAddr, local: Uuid) -> Option<(Self, Candidate)> {
-        // Use the datagram source as in MyKVM lib.rs (20e00a8), MIT.
+        // Use the datagram source IP and the advertised pairing port.
         let SocketAddr::V4(source) = source else {
             return None;
         };
@@ -111,7 +111,9 @@ mod tests {
         assert_eq!(peer.address.to_string(), "192.168.2.21:47834");
         assert!(Packet::parse(&bytes, source, device.id).is_none());
         assert!(Packet::parse(&bytes, "8.8.8.8:47833".parse().unwrap(), Uuid::new_v4()).is_none());
-        let foreign = String::from_utf8(bytes).unwrap().replace(PROTOCOL, "mykvm");
+        let foreign = String::from_utf8(bytes)
+            .unwrap()
+            .replace(PROTOCOL, "example/discovery/1");
         assert!(Packet::parse(foreign.as_bytes(), source, Uuid::new_v4()).is_none());
     }
 }

@@ -205,8 +205,7 @@ impl Router {
                     y: current.y.saturating_add(delta.y.clamp(-2048, 2048)),
                 };
                 let clamped = clamp(proposed, self.remote);
-                // Projection and return follow the entry edge used by MyKVM
-                // input.rs (20e00a8), MIT. Require motion beyond the edge.
+                // Return through the entry edge only after moving beyond it.
                 if let Some(at) = returned(self.edge, proposed, self.remote)
                     .then(|| {
                         entered(

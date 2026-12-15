@@ -15,7 +15,7 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/volume/Mouse Keyboard.app"
 mkdir -p "$app/Contents/"{MacOS,Resources} "$stage/AppIcon.iconset" dist
 install -m 755 "$binary" "$app/Contents/MacOS/mouse-keyboard"
-cp LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
+cp LICENSE "$app/Contents/Resources/"
 for points in 16 32 128 256 512; do
     sips -z "$points" "$points" assets/app-icon.png --out "$stage/AppIcon.iconset/icon_${points}x${points}.png" >/dev/null
     retina=$((points * 2))

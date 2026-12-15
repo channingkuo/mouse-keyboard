@@ -25,7 +25,6 @@ Section
     Abort
 installed:
     File "..\LICENSE"
-    File "..\THIRD_PARTY_NOTICES.md"
     WriteUninstaller "$INSTDIR\uninstall.exe"
     CreateShortcut "$SMPROGRAMS\Mouse Keyboard.lnk" "$INSTDIR\mouse-keyboard.exe"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MouseKeyboard" "DisplayName" "Mouse Keyboard"

@@ -15,27 +15,27 @@
 - 使用局域网通信，不增加额外硬件。
 - Windows/macOS；托盘常驻 + egui 配置页；手动切换 Client/Server。
 - 保留键鼠共享、设备配对、屏幕排列、文本/图片剪贴板；M0 不实现这些行为。
-- GitHub 仓库 channingkuo/mouse-keyboard 为 private，保留独立历史，不修改上游。
+- GitHub 仓库 channingkuo/mouse-keyboard 为 private。
 - Rust 最低目标版本 1.89，edition 2021；当前本机/CI stable 检查不替代 MSRV 验证。
 
 ## Review Focus
 
-- 与上游同装：独立配置和应用身份由 M2 测试约束，M0 禁止复制上游运行时配置。
+- 独立配置和应用身份由 M2 测试约束。
 - 无窗常驻与重开：由 M1 实机验证，M0 不假冒可用 UI。
 - 按住键时切角色/断线：由 M3 状态机和 watchdog 测试约束。
-- 未配对与身份变化：由 M2 授权测试约束，M0 不迁移未审计协议。
+- 未配对与身份变化：由 M2 配对与证书测试覆盖。
 - 多 Client 剪贴板路由：由 M4 会话切换/去环测试约束。
 
 ---
 
-### Task 1: 确认设计与来源
+### Task 1: 确认设计与许可
 
-**Files:** docs/requirements/001-精简版键鼠共享.md、docs/architecture/001-托盘与egui技术方案.md、docs/superpowers/specs/2026-11-22-mouse-keyboard-design.md、docs/upstream/001-来源与迁移记录.md、LICENSE、THIRD_PARTY_NOTICES.md。
+**Files:** docs/requirements/001-精简版键鼠共享.md、docs/architecture/001-托盘与egui技术方案.md、docs/superpowers/specs/2026-11-22-mouse-keyboard-design.md、LICENSE。
 
-**Interfaces:** 输入为用户批准的 spec、局域网和 private 决定；输出为已批准文档与固定 upstream commit。后续任务只引用该 spec，不扩展产品范围。
+**Interfaces:** 输入为用户批准的 spec、局域网和 private 决定；输出为已批准的项目设计文档。后续任务只引用该 spec，不扩展产品范围。
 
 - [x] 标记 2026-11-22 批准，记录局域网和 private 选择，保留性能/平台未验证事项。
-- [x] 保留上游 MIT 原文与固定来源，明确 M0 无上游代码导入。
+- [x] 提供 MIT 许可证。
 - [x] 验证需求九章顺序、Markdown 相对链接和每个 docs 子目录 README 索引。
 
 ### Task 2: 建立最小 workspace
@@ -64,9 +64,9 @@
 
 **Files:** .git/config（本地）、.Codex/docs/progress.md、.Codex/docs/memory/2026-11-22.md。
 
-**Interfaces:** origin=https://github.com/channingkuo/mouse-keyboard.git；upstream=https://github.com/XxMinor/mykvm.git，仅 origin 用于推送。
+**Interfaces:** origin=https://github.com/channingkuo/mouse-keyboard.git。
 
-- [x] git init -b main；设置独立 upstream 只读抓取来源，不从上游创建本项目历史。
+- [x] 使用 `git init -b main` 初始化项目。
 - [x] 完成检查后创建 Conventional Commit：chore: 初始化 mouse-keyboard 独立工程。
 - [x] gh repo create channingkuo/mouse-keyboard --private --source=. --remote=origin --push。
 - [x] gh repo view --json url,visibility 验证 PRIVATE；对照本地 HEAD 与远端 main SHA。

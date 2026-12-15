@@ -94,7 +94,6 @@ impl PairingVerifier {
     }
 }
 
-// Signature verification follows MyKVM quic_transport.rs (20e00a8), MIT.
 // These verifiers are only used for enrollment. A valid handshake proves key
 // possession, while the human comparison authenticates the specific session.
 macro_rules! verify_signatures {

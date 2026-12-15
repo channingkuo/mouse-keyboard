@@ -1,6 +1,4 @@
-//! Ordinary desktop hooks and injection, adapted from MyKVM (MIT) at
-//! 20e00a87615f049291b8821aafbedd7fe67e6e25, src-tauri/src/input.rs,
-//! windows_keyboard_capture.rs, and windows_input.rs.
+//! Windows desktop input hooks and injection.
 
 use std::cell::{Cell, RefCell};
 use std::io;

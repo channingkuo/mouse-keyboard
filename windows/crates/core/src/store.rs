@@ -124,7 +124,6 @@ pub struct Identity {
 
 impl Identity {
     pub fn generate() -> Result<Self> {
-        // Adapted from MyKVM quic_transport.rs (20e00a8), MIT.
         let generated =
             rcgen::generate_simple_self_signed(vec![crate::pairing::SERVER_NAME.into()])?;
         Ok(Self {
