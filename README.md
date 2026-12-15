@@ -1,93 +1,83 @@
-# mouse-keyboard
+# Mouse Keyboard
 
-基于 [XxMinor/mykvm](https://github.com/XxMinor/mykvm) 逐步改造的独立键鼠共享项目。
+Share one keyboard and mouse between two computers on the same local network. Move the pointer across a configured screen edge to control the other computer, then move it back across the same boundary to return. Either computer can act as the controller.
 
-目标：局域网通信，不增加额外硬件；macOS 使用 AppKit 系统菜单栏，Windows 使用原生托盘菜单；手动切换 Client/Server；保留键鼠共享、配对、屏幕排列和文本/图片剪贴板。
+Mouse Keyboard supports keyboard input, pointer movement, mouse buttons, and scrolling. It uses one primary display per computer and one active controller–receiver session. Clipboard synchronization is planned.
 
-## 当前状态
+## Install
 
-M3 已接入已配对设备间的键鼠共享。两端分别选主控端与接收端，设置共享边，两端各自开启共享，再从主控端推过对应边。首轮支持两台设备各一个主屏和单条活动控制会话。剪贴板同步将在 M4 接入。
+Get the installer for each computer from [GitHub Releases](https://github.com/channingkuo/mouse-keyboard/releases). Releases include a `SHA256SUMS.txt` file.
 
-偏好设置提供“简体中文 / English”语言选择，切换立即生效并在重启后保留；Windows 托盘菜单同步切换。
+| Platform | Installer | Where to open the app |
+| --- | --- | --- |
+| macOS on Apple Silicon | `macos-arm64.dmg` | Drag **Mouse Keyboard** into Applications, launch it, and click the keyboard icon in the menu bar. |
+| macOS on Intel | `macos-x86_64.dmg` | Drag **Mouse Keyboard** into Applications, launch it, and click the keyboard icon in the menu bar. |
+| Windows x64 | `windows-x86_64-setup.exe` | Run the per-user installer, launch **Mouse Keyboard** from the Start menu, and open the keyboard icon in the system tray. |
 
-## 文档
+The Swift package targets macOS 12 and later. **Open at login** is available in the installed macOS app on macOS 13 and later, and in the Windows tray menu. macOS installers are ad hoc signed and distributed without notarization. Windows installers are unsigned.
 
-- [文档索引](docs/README.md)
-- [需求 001](docs/requirements/001-精简版键鼠共享.md)
-- [技术方案 001](docs/architecture/001-托盘与egui技术方案.md)
-- [已批准 Spec](docs/superpowers/specs/2026-11-22-mouse-keyboard-design.md)
-- [M3 输入与屏幕审计](docs/upstream/003-M3输入与屏幕审计.md)
-- [M3 实施计划](docs/superpowers/plans/2026-11-22-m3-input-sharing.md)
-- [界面对齐与语言验证](docs/maintenance/005-界面对齐与语言验证.md)
-- [M3 使用与验证](docs/maintenance/004-M3使用与验证.md)
-- [M2 实施计划](docs/superpowers/plans/2026-11-22-m2-identity-discovery-pairing.md)
-- [M2 验证、配对流程与数据恢复](docs/maintenance/003-M2验证与数据恢复.md)
-- [M1 实施计划](docs/superpowers/plans/2026-11-22-m1-tray-egui.md)
-- [M1 验证记录](docs/maintenance/002-M1验证记录.md)
-- [上游来源与迁移记录](docs/upstream/001-来源与迁移记录.md)
-- [阶段进展](.Codex/docs/progress.md)
+## Pair and share
 
-## 结构
+1. Open Mouse Keyboard on both computers while they are on the same IPv4 LAN. The first-run menus use Simplified Chinese. Select **Language → English** in the preferences section to follow the labels below. The selection is saved.
+2. Under **Role**, choose **Controller** on the computer whose keyboard and mouse you will use. Choose **Receiver** on the other computer.
+3. On one computer, select **Allow pairing**. On the other, select **Scan local network** and choose the device when it appears. If discovery is unavailable, use **Add by IP…** and enter the other computer's IPv4 address and its pairing port if needed.
+4. Compare the entire pairing code on both screens. If the codes match, select **Codes match · Approve** on both computers.
+5. On the controller, select the paired computer under **Target**. On the receiver, select the paired controller under **Controller**. Set **Screen edge** and **Screen alignment** on the controller. **Proportional** maps the full edge. Top, bottom, left, or right alignment limits crossing to the overlapping part of the edge.
+6. Select **Enable sharing** on both computers and close both menus. Move the controller's pointer past the configured screen edge. To pause sharing from the controller, press **Control + Option + Esc** on macOS or **Ctrl + Alt + Esc** on Windows.
 
-| 路径 | 职责 |
-|---|---|
-| [macos](macos/Package.swift) | 独立 SwiftPM 工程，AppKit 系统菜单、Network.framework 和 CoreGraphics |
-| [windows](windows/Cargo.toml) | Rust 原生托盘菜单，crates/core 和 crates/platform 实现通信及键鼠控制 |
-| [protocol](protocol/README.md) | 局域网 v1 协议、Swift 与 Windows 核心互通测试 |
+## Permissions and connectivity
 
-## 开发验证
+- **macOS.** Use **System permissions** to grant the requested input permissions. The controller uses Accessibility and Input Monitoring. Reopen the menu to refresh permission status before trying sharing again.
+- **Windows.** Use **System permissions** to open Windows Firewall settings. If discovery or pairing fails, check whether the firewall permits Mouse Keyboard on the active network.
+- **Ports.** The default UDP ports are 47833 for discovery, 47834 for pairing, and 47835 for input. Both computers must use the same discovery port. Use **Change default ports…** to resolve conflicts. Choose three distinct ports between 1024 and 65535. Changing ports stops current sharing and pairing attempts and keeps saved pairings.
+- **Temporary pause.** Close open Mouse Keyboard menus and edit dialogs before crossing the edge. Verify that both computers still have **Enable sharing** checked after closing the menus.
 
-### macOS 12 及以上
+## Build and test
 
-使用 Xcode 打开 `macos/Package.swift`，或安装 Swift 5.9 以上的 Command Line Tools 后从仓库根目录运行以下命令。Mac 构建、运行和打包均无需安装 Rust。
+Run commands from the repository root.
+
+### macOS
+
+The app uses SwiftPM, AppKit, Network.framework, and CoreGraphics. Install Xcode or the Command Line Tools with Swift 5.9 or later. Building and packaging the macOS app requires only the Apple toolchain.
 
 ```sh
 bash macos/build.sh
 macos/.build/release/MouseKeyboard
 ```
 
-菜单栏的「偏好设置」显示发现、配对和输入端口，默认依次为 UDP 47833、47834、47835。遇到红字提示可释放端口再打开菜单，或随时选择「修改默认端口…」。三个端口须互不相同，取值 1024–65535。更改后立即保存并停止当前共享和配对请求，保留已配对设备。局域网自动发现要求两端发现端口一致。
-
-设备名称默认使用系统主机名，最多 32 个字符。旧版默认名「本机」和「Mac」会在升级后自动替换。通过「更改设备名…」手动命名后，名称不再跟随主机名变化。
-
-主控端可在「屏幕对齐」选择左右边的上对齐、下对齐或上下边的左对齐、右对齐。对齐后只能从两块屏幕重叠的边段穿越。默认按比例映射整条边。
-
-Mac 的「系统权限」显示当前进程的授权状态。点击缺失项申请权限，授权后重新打开菜单并启用共享。
-
-点击键盘图标，在菜单内选择角色、改名和设置语言。先在一端允许配对，另一端刷新选择设备或输入 IPv4 地址和可选端口。两边核对短码后确认，主控端选择共享边缘，两端启用共享。菜单展开期间暂停输入，收起后恢复。主控端可用 Control + Option + Esc 紧急暂停。
-
-`macos/.build/release/MouseKeyboard --menu-smoke` 在交互桌面执行 20 次菜单开关，不启动网络。打包使用 `bash packaging/macos.sh 0.3.2 "$(uname -m)"`，版本与根 Cargo.toml 保持一致。详见[原生菜单栏验收](docs/maintenance/006-原生菜单栏.md)。
-
-新安装使用钥匙串保存私钥。旧版 Mac 从原有配置目录读取身份和配对，保留旧私钥文件。新身份恢复需要原钥匙串，仅复制 JSON 文件无法恢复。macOS 13 及以上的应用包可在菜单设置登录启动。
+The build script runs the native self-test. In an interactive desktop session, run `macos/.build/release/MouseKeyboard --menu-smoke` to exercise 20 menu open-and-close cycles.
 
 ### Windows
 
-Rust 最低目标版本 1.89；当前 CI 使用 stable。最低版本尚未单独验证。
+The app uses Rust and Win32. Build on Windows with the stable Rust MSVC toolchain, including rustfmt and Clippy, and the Visual Studio C++ build tools. The workspace declares Rust 1.89 as its minimum target. CI uses stable.
 
-```sh
+```powershell
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --workspace --release --locked
+cargo run -p mouse-keyboard --release --locked
 ```
 
+On an interactive Windows desktop, run `cargo run -p mouse-keyboard --release --locked -- --menu-smoke` to exercise 20 tray menu open-and-close cycles.
 
-`cargo run -p mouse-keyboard --release --locked` 无窗启动，从系统托盘打开设置或退出。关闭设置后后台继续运行。
+### Protocol and packaging
 
-在 Windows 交互桌面运行 `cargo run -p mouse-keyboard --release --locked -- --menu-smoke` 可验证原生菜单连续开关 20 次。
+Run `bash protocol/test.sh` on a Mac with Swift and Rust installed to test pairing and input messages between the Swift and Rust implementations using loopback connections and synthetic input. Real keyboard and pointer behavior still needs an interactive two-computer test.
 
-### 跨语言验证
+The [release workflow](.github/workflows/ci.yml) builds both macOS DMGs and the Windows x64 NSIS installer. It publishes a versioned release for a push to `main` after the three packaging jobs and the protocol test pass. The version comes from the root `Cargo.toml`.
 
-在同时安装 Swift 和 Rust 的 Mac 上运行 `bash protocol/test.sh`。测试使用随机本机端口、临时身份和合成输入，不访问真实键鼠。该任务独立于 Mac 安装包构建。
+| Directory | Contents |
+| --- | --- |
+| [`macos/`](macos/) | Swift app and native macOS integration |
+| [`windows/`](windows/) | Win32 app, Rust core, and Windows platform adapters |
+| [`protocol/`](protocol/) | LAN protocol specification and interoperability tests |
+| [`docs/`](docs/) | Requirements, design records, and validation notes |
 
-## 安装包与发布
+## License
 
-[GitHub Releases](https://github.com/channingkuo/mouse-keyboard/releases) 提供 macOS Apple Silicon DMG、macOS Intel DMG 和 Windows x86_64 每用户安装 EXE。macOS 使用 ad hoc 签名，尚无 Developer ID 公证，Windows 安装包尚无 Authenticode 签名。
+Distributed under the [MIT License](LICENSE).
 
-每次提交提高根 Cargo.toml 的 workspace 版本并同步 Cargo.lock。CI 检查推送到 main 的首父提交链版本逐次递增。Windows 四项 Rust 检查、Mac 原生自检、三份安装包及独立协议互通任务全部成功后，由推送的末尾提交创建 `v<version>` Release，附 SHA256SUMS。请逐次推送需要各自发布的版本。已有标签会导致发布失败，已发布资产保留。PR 和手动运行只生成 workflow artifacts。
+## Design acknowledgment
 
-应用主图标和托盘图形源于同一设计。可用 `bash scripts/make-icon.sh` 与 ImageMagick 更新生成素材。
-
-## 来源与许可
-
-新代码使用 MIT。上游固定参考提交为 `20e00a87615f049291b8821aafbedd7fe67e6e25`。M2 改写了配置、身份、发现和配对模块，保留上游版权与许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目与原 MyKVM 使用独立身份和配置，不承诺协议互通。
+Mouse Keyboard draws on the design of [XxMinor/mykvm](https://github.com/XxMinor/mykvm) for LAN discovery, device pairing, and switching keyboard and mouse control at screen edges.
