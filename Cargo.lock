@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-keyboard"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "mouse-keyboard-core",
  "mouse-keyboard-platform",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-keyboard-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "directories",
  "if-addrs",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-keyboard-platform"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "mouse-keyboard-core",
  "windows-sys 0.61.2",

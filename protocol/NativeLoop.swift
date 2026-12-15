@@ -29,7 +29,7 @@ enum NativeLoop {
         }
       }
       p.complete = { result in
-        guard case .success = result else { fatalError("Native pair failed") }
+        if case .failure(let error) = result { fatalError("Native pair failed: \(error)") }
         approvals += 1
         if approvals == 2 {
           listener?.cancel()

@@ -56,7 +56,7 @@ Mac 的「系统权限」显示当前进程的授权状态。点击缺失项申�
 
 点击键盘图标，在菜单内选择角色、改名和设置语言。先在一端允许配对，另一端刷新选择设备或输入 IPv4 地址和可选端口。两边核对短码后确认，主控端选择共享边缘，两端启用共享。菜单展开期间暂停输入，收起后恢复。主控端可用 Control + Option + Esc 紧急暂停。
 
-`macos/.build/release/MouseKeyboard --menu-smoke` 在交互桌面执行 20 次菜单开关，不启动网络。打包使用 `bash packaging/macos.sh 0.3.1 "$(uname -m)"`，版本与根 Cargo.toml 保持一致。详见[原生菜单栏验收](docs/maintenance/006-原生菜单栏.md)。
+`macos/.build/release/MouseKeyboard --menu-smoke` 在交互桌面执行 20 次菜单开关，不启动网络。打包使用 `bash packaging/macos.sh 0.3.2 "$(uname -m)"`，版本与根 Cargo.toml 保持一致。详见[原生菜单栏验收](docs/maintenance/006-原生菜单栏.md)。
 
 新安装使用钥匙串保存私钥。旧版 Mac 从原有配置目录读取身份和配对，保留旧私钥文件。新身份恢复需要原钥匙串，仅复制 JSON 文件无法恢复。macOS 13 及以上的应用包可在菜单设置登录启动。
 

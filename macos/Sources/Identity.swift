@@ -74,10 +74,17 @@ struct Identity: Codable {
     let attrs =
       [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClass: kSecAttrKeyClassPrivate]
       as CFDictionary
+    // Older SDKs omit the declaration of this Security.framework export.
+    typealias CreateIdentity =
+      @convention(c) (CFAllocator?, SecCertificate, SecKey) -> Unmanaged<SecIdentity>?
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SecIdentityCreate") else {
+      throw Failure("系统缺少 SecIdentityCreate")
+    }
+    let createIdentity = unsafeBitCast(symbol, to: CreateIdentity.self)
     guard schema == 1, validID(id),
       let certificate = SecCertificateCreateWithData(nil, Data(cert) as CFData),
       let privateKey = SecKeyCreateWithData(signer.x963Representation as CFData, attrs, nil),
-      let identity = SecIdentityCreate(nil, certificate, privateKey),
+      let identity = createIdentity(nil, certificate, privateKey)?.takeRetainedValue(),
       let local = sec_identity_create(identity)
     else { throw Failure("设备身份无效，请恢复备份") }
     return local
