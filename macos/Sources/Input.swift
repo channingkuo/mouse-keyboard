@@ -31,10 +31,22 @@ struct Router {
     return horizontal ? Point(x: 0, y: mapped) : Point(x: mapped, y: 0)
   }
 
+  private func encode(_ point: Point) -> Event {
+    .Move(
+      x: UInt16(point.x * 65535 / (remote.width - 1)),
+      y: UInt16(point.y * 65535 / (remote.height - 1)))
+  }
+
   mutating func move(_ at: Point, _ delta: Point, held: Bool) -> (Event?, Point?)? {
     let positive = edge == "Right" || edge == "Bottom"
     var park: Point?
     if let cursor {
+      // Entry already rejects a jump of more than 250 points. Parking the local pointer
+      // can surface as one jump of the whole park distance on the next hardware move, so
+      // hold the remote position instead of reading it as a return.
+      if abs(delta.x) > 250 || abs(delta.y) > 250 {
+        return (encode(cursor), nil)
+      }
       let proposed = Point(
         x: cursor.x + min(2048, max(-2048, delta.x)), y: cursor.y + min(2048, max(-2048, delta.y)))
       let coordinate = horizontal ? proposed.x : proposed.y
@@ -74,11 +86,7 @@ struct Router {
       park = Point(x: local.width / 2, y: local.height / 2)
     }
     guard let cursor else { return nil }
-    return (
-      .Move(
-        x: UInt16(cursor.x * 65535 / (remote.width - 1)),
-        y: UInt16(cursor.y * 65535 / (remote.height - 1))), park
-    )
+    return (encode(cursor), park)
   }
 }
 
@@ -99,6 +107,7 @@ final class Desktop {
   private var pressed = Set<Int>(), held = Set<MouseButton>()
   private var cursor: CGPoint?
   private var scroll = Point(x: 0, y: 0)
+  private var associated = true
   weak var session: Session?
   var emergency: (() -> Void)?
   static var size: Size {
@@ -122,7 +131,16 @@ final class Desktop {
       held = []
     }
     release()
+    associate(true)
     session = nil
+  }
+  // Disconnecting the cursor from the mouse freezes the local pointer: every event keeps
+  // a constant absolute location and carries the device delta, which is what the remote
+  // side needs. Suppressing events at the session tap alone does not hold the pointer.
+  private func associate(_ value: Bool) {
+    guard value != associated else { return }
+    associated = value
+    CGAssociateMouseAndMouseCursorPosition(value ? 1 : 0)
   }
   func configure(_ current: Session, layout: Layout) throws {
     if !current.active {
@@ -197,10 +215,15 @@ final class Desktop {
         let d = Point(
           x: Int(event.getIntegerValueField(.mouseEventDeltaX)),
           y: Int(event.getIntegerValueField(.mouseEventDeltaY)))
+        let wasRemote = router?.cursor != nil
         guard let (message, park) = router?.move(at, d, held: !pressed.isEmpty || !held.isEmpty)
         else { return false }
         try session.send(message)
-        if let park { CGWarpMouseCursorPosition(park.cg) }
+        if let park {
+          // Entering the remote screen disconnects the pointer; coming back reconnects it.
+          associate(!wasRemote)
+          parkCursor(park)
+        }
         return session.active
       default:
         guard
@@ -225,6 +248,11 @@ final class Desktop {
     event.flags = flags
     event.setIntegerValueField(.eventSourceUserData, value: marker)
     event.post(tap: .cghidEventTap)
+  }
+  // The pointer is disconnected from the mouse while remote, so placing it is a plain
+  // warp: no event is generated and the reported deltas stay device deltas.
+  private func parkCursor(_ point: Point) {
+    CGWarpMouseCursorPosition(point.cg)
   }
   func apply(_ value: Event?) throws {
     guard let value else {
