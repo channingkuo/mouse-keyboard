@@ -23,7 +23,7 @@ The Swift package targets macOS 12 and later. **Open at login** is available in 
 3. On one computer, select **Allow pairing**. On the other, select **Scan local network** and choose the device when it appears. If discovery is unavailable, use **Add by IP…** and enter the other computer's IPv4 address and its pairing port if needed.
 4. Compare the entire pairing code on both screens. If the codes match, select **Codes match · Approve** on both computers.
 5. On the controller, select the paired computer under **Target**. On the receiver, select the paired controller under **Controller**. Set **Screen edge** and **Screen alignment** on the controller. **Proportional** maps the full edge. Top, bottom, left, or right alignment limits crossing to the overlapping part of the edge.
-6. Select **Enable sharing** on both computers and close both menus. Move the controller's pointer past the configured screen edge. To pause sharing from the controller, press **Control + Option + Esc** on macOS or **Ctrl + Alt + Esc** on Windows.
+6. Select **Enable sharing** on both computers and close both menus. Move the controller's pointer past the configured screen edge, or press **Esc** twice within 350 ms on the controller to switch directly between the two computers. To pause sharing from the controller, press **Control + Option + Esc** on macOS or **Ctrl + Alt + Esc** on Windows.
 
 ## Permissions and connectivity
 

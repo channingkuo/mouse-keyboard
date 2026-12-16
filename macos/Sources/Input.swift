@@ -22,6 +22,7 @@ struct Router {
   let edge: String
   let local, remote: Size
   var alignment: Alignment = .proportional
+  var lastEscape: UInt64?
   private var horizontal: Bool { edge == "Left" || edge == "Right" }
 
   private func project(_ point: Point, from: Size, to: Size) -> Point? {
@@ -44,6 +45,24 @@ struct Router {
       y: UInt16(point.y * 65535 / (remote.height - 1)))
   }
 
+  mutating func escapePress(at timestamp: UInt64, eligible: Bool) -> Motion? {
+    let first = lastEscape
+    lastEscape = nil
+    guard eligible else { return nil }
+    guard let first, timestamp >= first, timestamp - first <= 350_000_000 else {
+      lastEscape = timestamp
+      return nil
+    }
+    if cursor != nil {
+      cursor = nil
+      armed = false
+      return .returnToLocal(Point(x: local.width / 2, y: local.height / 2))
+    }
+    let center = Point(x: remote.width / 2, y: remote.height / 2)
+    cursor = center
+    return .enterRemote(encode(center))
+  }
+
   mutating func move(_ at: Point, _ delta: Point, held: Bool) -> Motion? {
     let positive = edge == "Right" || edge == "Bottom"
     if let cursor {
@@ -60,6 +79,7 @@ struct Router {
         var target = project(next, from: remote, to: local)
       {
         self.cursor = nil
+        lastEscape = nil
         armed = false
         if horizontal {
           target.x = positive ? local.width - 9 : 8
@@ -87,6 +107,7 @@ struct Router {
       } else {
         start.y = positive ? 8 : remote.height - 9
       }
+      lastEscape = nil
       cursor = start
       return .enterRemote(encode(start))
     }
@@ -107,6 +128,7 @@ private let marker: Int64 = 0x4d4b_5357
 final class Desktop {
   private var tap: CFMachPort?
   private var router: Router?
+  private var suppressEscape = false
   private var pressed = Set<Int>(), held = Set<MouseButton>()
   private var cursor: CGPoint?
   private var scroll = Point(x: 0, y: 0)
@@ -129,6 +151,7 @@ final class Desktop {
   }
   func stop() {
     router = nil
+    suppressEscape = false
     if let tap {
       CFMachPortInvalidate(tap)
       self.tap = nil
@@ -227,6 +250,21 @@ final class Desktop {
       CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
     CGEvent.tapEnable(tap: port, enable: true)
   }
+  private func route(_ motion: Router.Motion, in session: Session) throws {
+    switch motion {
+    case .enterRemote(let message):
+      // Freeze the local pointer before sending input. Warping here can affect the next delta.
+      try associate(false)
+      try setCursorHidden(true)
+      try session.send(message)
+    case .moveRemote(let message):
+      try session.send(message)
+    case .returnToLocal(let at):
+      try restoreControllerCursor(at: at)
+      try session.send(nil)
+    }
+  }
+
   private func capture(_ type: CGEventType, _ event: CGEvent) -> Bool {
     guard let session, session.active, event.getIntegerValueField(.eventSourceUserData) != marker
     else { return false }
@@ -247,9 +285,28 @@ final class Desktop {
         let down =
           type == .flagsChanged
           ? event.flags.rawValue & (sides[mac]?.0 ?? 0) != 0 : type == .keyDown
-        if remote && !pressed.contains(mac)
-          && (!down || event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
-        {
+        let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if mac == 53 {
+          if suppressEscape {
+            suppressEscape = down
+            return true
+          }
+          if down {
+            let modifiers: CGEventFlags = [
+              .maskCommand, .maskShift, .maskAlternate, .maskControl, .maskSecondaryFn,
+            ]
+            let eligible = !repeating && pressed.isEmpty && held.isEmpty
+              && event.flags.intersection(modifiers).isEmpty
+            if let motion = router?.escapePress(at: event.timestamp, eligible: eligible) {
+              try route(motion, in: session)
+              suppressEscape = true
+              return true
+            }
+          }
+        } else if down {
+          router?.lastEscape = nil
+        }
+        if remote && !pressed.contains(mac) && (!down || repeating) {
           return false
         }
         if down { pressed.insert(mac) } else { pressed.remove(mac) }
@@ -268,19 +325,7 @@ final class Desktop {
           y: Int(event.getIntegerValueField(.mouseEventDeltaY)))
         guard let motion = router?.move(at, d, held: !pressed.isEmpty || !held.isEmpty)
         else { return false }
-        switch motion {
-        case .enterRemote(let message):
-          // Freeze at the exit edge before sending any input. A center warp here can
-          // contaminate the next mouse delta.
-          try associate(false)
-          try setCursorHidden(true)
-          try session.send(message)
-        case .moveRemote(let message):
-          try session.send(message)
-        case .returnToLocal(let at):
-          try restoreControllerCursor(at: at)
-          try session.send(nil)
-        }
+        try route(motion, in: session)
         return session.active
       default:
         guard

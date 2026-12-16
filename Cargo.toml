@@ -3,7 +3,7 @@ members = ["windows/crates/core", "windows/crates/platform", "windows"]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"

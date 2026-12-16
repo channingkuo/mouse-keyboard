@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -64,6 +65,8 @@ pub(crate) struct Router {
     held: Held,
     gate: bool,
     armed: bool,
+    last_escape: Option<Instant>,
+    suppress_escape: bool,
     fault: Option<&'static str>,
 }
 
@@ -85,6 +88,8 @@ impl Router {
             held: Held::default(),
             gate: false,
             armed: false,
+            last_escape: None,
+            suppress_escape: false,
             fault: None,
         }
     }
@@ -98,6 +103,7 @@ impl Router {
         if !open {
             self.cursor = None;
             self.armed = false;
+            self.last_escape = None;
         }
     }
 
@@ -117,10 +123,15 @@ impl Router {
         self.events = None;
         self.cursor = None;
         self.gate = false;
+        self.last_escape = None;
         self.fault = Some(reason);
     }
 
     pub fn captured(&mut self, event: Capture) -> Disposition {
+        self.captured_at(event, Instant::now())
+    }
+
+    fn captured_at(&mut self, event: Capture, now: Instant) -> Disposition {
         if event == Capture::Lost {
             self.stop("系统输入监听已停止，请重新开启共享。");
             return Disposition::Pass;
@@ -129,6 +140,38 @@ impl Router {
             self.send(Event::Release);
             self.stop("已使用 Ctrl + Alt + Esc 暂停共享。");
             return Disposition::Suppress;
+        }
+
+        if let Capture::Key {
+            code: 0x1b,
+            down,
+            repeat,
+        } = event
+        {
+            if self.suppress_escape {
+                self.suppress_escape = down;
+                return Disposition::Suppress;
+            }
+            if down {
+                if self.gate && self.events.is_some() && !repeat && self.held.empty() {
+                    if self.last_escape.take().is_some_and(|first| {
+                        now.duration_since(first) <= Duration::from_millis(350)
+                    }) {
+                        let switched = if self.cursor.is_some() {
+                            self.return_local(self.local.size.center())
+                        } else {
+                            self.enter_remote(self.remote.center())
+                        };
+                        self.suppress_escape = matches!(switched, Disposition::Park(_));
+                        return switched;
+                    }
+                    self.last_escape = Some(now);
+                } else {
+                    self.last_escape = None;
+                }
+            }
+        } else if matches!(event, Capture::Key { down: true, .. }) {
+            self.last_escape = None;
         }
 
         // If the hook started after a physical press, its release still
@@ -184,17 +227,7 @@ impl Router {
             ) else {
                 return Disposition::Pass;
             };
-            if !self.send(motion(anchor, self.remote)) {
-                return Disposition::Pass;
-            }
-            self.cursor = Some(anchor);
-            return Disposition::Park(global(
-                Point {
-                    x: self.local.size.width as i32 / 2,
-                    y: self.local.size.height as i32 / 2,
-                },
-                self.local.origin,
-            ));
+            return self.enter_remote(anchor);
         }
 
         let frame = match event {
@@ -218,13 +251,7 @@ impl Router {
                     })
                     .flatten()
                 {
-                    self.cursor = None;
-                    self.armed = false;
-                    return if self.send(Event::Release) {
-                        Disposition::Park(global(at, self.local.origin))
-                    } else {
-                        Disposition::Pass
-                    };
+                    return self.return_local(at);
                 }
                 self.cursor = Some(clamped);
                 motion(clamped, self.remote)
@@ -239,6 +266,26 @@ impl Router {
         };
         if self.send(frame) {
             Disposition::Suppress
+        } else {
+            Disposition::Pass
+        }
+    }
+
+    fn enter_remote(&mut self, anchor: Point) -> Disposition {
+        if !self.send(motion(anchor, self.remote)) {
+            return Disposition::Pass;
+        }
+        self.last_escape = None;
+        self.cursor = Some(anchor);
+        Disposition::Park(global(self.local.size.center(), self.local.origin))
+    }
+
+    fn return_local(&mut self, at: Point) -> Disposition {
+        self.cursor = None;
+        self.armed = false;
+        self.last_escape = None;
+        if self.send(Event::Release) {
+            Disposition::Park(global(at, self.local.origin))
         } else {
             Disposition::Pass
         }
@@ -576,6 +623,97 @@ mod tests {
             ));
             assert_eq!(rx.try_recv().unwrap(), Event::Release);
         }
+    }
+
+    #[test]
+    fn double_escape_toggles_an_open_route() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut router = Router::new(
+            screen(),
+            screen().size,
+            Edge::Right,
+            Alignment::Proportional,
+            tx,
+        );
+        let start = Instant::now();
+        let esc = |down, repeat| Capture::Key {
+            code: 0x1b,
+            down,
+            repeat,
+        };
+        let input = |router: &mut Router, ms, down, repeat| {
+            router.captured_at(esc(down, repeat), start + Duration::from_millis(ms))
+        };
+        router.set_gate(true);
+        assert_eq!(input(&mut router, 0, true, false), Disposition::Pass);
+        assert_eq!(input(&mut router, 50, true, true), Disposition::Pass);
+        assert_eq!(input(&mut router, 60, false, false), Disposition::Pass);
+        assert_eq!(input(&mut router, 100, true, false), Disposition::Pass);
+        assert_eq!(input(&mut router, 110, false, false), Disposition::Pass);
+        assert_eq!(input(&mut router, 451, true, false), Disposition::Pass);
+        assert_eq!(input(&mut router, 460, false, false), Disposition::Pass);
+        router.set_gate(false);
+        assert_eq!(input(&mut router, 470, true, false), Disposition::Pass);
+        assert_eq!(input(&mut router, 480, false, false), Disposition::Pass);
+        assert_eq!(input(&mut router, 485, true, false), Disposition::Pass);
+        assert_eq!(input(&mut router, 486, false, false), Disposition::Pass);
+        assert!(rx.try_recv().is_err());
+
+        router.set_gate(true);
+        assert_eq!(input(&mut router, 490, true, false), Disposition::Pass);
+        assert_eq!(input(&mut router, 500, false, false), Disposition::Pass);
+        assert_eq!(
+            input(&mut router, 540, true, false),
+            Disposition::Park(screen().size.center())
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            motion(screen().size.center(), screen().size)
+        );
+        assert_eq!(input(&mut router, 550, true, true), Disposition::Suppress);
+        assert_eq!(input(&mut router, 560, false, false), Disposition::Suppress);
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(input(&mut router, 600, true, false), Disposition::Suppress);
+        assert_eq!(input(&mut router, 610, false, false), Disposition::Suppress);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Event::Key {
+                code: 0x1b,
+                down: true
+            }
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Event::Key {
+                code: 0x1b,
+                down: false
+            }
+        );
+        assert_eq!(
+            input(&mut router, 650, true, false),
+            Disposition::Park(screen().size.center())
+        );
+        assert_eq!(input(&mut router, 660, false, false), Disposition::Suppress);
+        assert_eq!(rx.try_recv().unwrap(), Event::Release);
+        assert!(router.cursor.is_none());
+
+        for code in [0xa2, 0xa4] {
+            assert_eq!(
+                router.captured_at(
+                    Capture::Key {
+                        code,
+                        down: true,
+                        repeat: false
+                    },
+                    start + Duration::from_millis(700),
+                ),
+                Disposition::Pass
+            );
+        }
+        assert_eq!(input(&mut router, 710, true, false), Disposition::Suppress);
+        assert_eq!(rx.try_recv().unwrap(), Event::Release);
+        assert!(router.fault().is_some());
     }
 
     #[test]

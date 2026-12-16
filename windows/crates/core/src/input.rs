@@ -126,6 +126,13 @@ impl Screen {
 }
 
 impl Size {
+    pub(crate) fn center(self) -> Point {
+        Point {
+            x: self.width as i32 / 2,
+            y: self.height as i32 / 2,
+        }
+    }
+
     pub(crate) fn usable(self) -> bool {
         (64..=32768).contains(&self.width) && (64..=32768).contains(&self.height)
     }

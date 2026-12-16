@@ -84,6 +84,19 @@ func selfTest() throws {
     _ = router.move(Point(x: 100, y: 100), Point(x: 1, y: 0), held: false)
     precondition(router.move(at, delta, held: false) == .enterRemote(firstMove))
   }
+  var shortcut = Router(edge: "Right", local: size, remote: Size(width: 1280, height: 720))
+  precondition(shortcut.escapePress(at: 0, eligible: true) == nil)
+  precondition(shortcut.escapePress(at: 50_000_000, eligible: false) == nil)
+  precondition(shortcut.escapePress(at: 100_000_000, eligible: true) == nil)
+  precondition(shortcut.escapePress(at: 451_000_000, eligible: true) == nil)
+  guard case .enterRemote? = shortcut.escapePress(at: 500_000_000, eligible: true)
+  else { preconditionFailure("Expected double Escape to enter the receiver") }
+  precondition(shortcut.cursor == Point(x: 640, y: 360))
+  precondition(shortcut.escapePress(at: 550_000_000, eligible: true) == nil)
+  precondition(
+    shortcut.escapePress(at: 600_000_000, eligible: true)
+      == .returnToLocal(Point(x: 960, y: 540)))
+  precondition(shortcut.cursor == nil)
   precondition(localIP("192.168.1.2") && !localIP("8.8.8.8"))
 }
 
