@@ -1,14 +1,16 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-16（0.4.5 安装信息与双端菜单仓库入口）。
+最后更新：2026-12-16（0.4.5 功能文档同步）。
 
 ## 当前状态
 
-0.3.0 本地候选版。用户要求 Mac 完全移除 Rust，macos/ 现为纯 SwiftPM 应用。Windows 的 Rust 工程保留在 windows/。两端按 protocol/ 中的 v1 规范通信，独立协议测试用于防止各自演进造成不兼容。旧版 egui 和过渡桥接记录已被本次决策取代。
+当前工作区版本为 0.4.5。macOS 使用独立的 SwiftPM 应用和 AppKit 菜单栏，Windows 使用 Rust 和 Win32 托盘。两端按 protocol/ 中的 v1 规范通信，独立协议测试用于验证兼容性。旧版 egui 和过渡桥接记录保留作历史参考。
 
-本机 Swift 自检、菜单 20 次开关、Swift 双端及 Swift 和 Windows Rust 核心双向回环、16 项核心测试与 Windows x64 目标 Clippy 通过。ARM 和 Intel 镜像校验通过。本地 Intel 包最低 macOS 13，尚未运行。Windows 安装包、双机键鼠和权限实测待验收。见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。
+0.3.0 原生菜单栏改造的验证结果见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。后续版本的验证结果见下方各阶段记录。
 
 ## 已完成
+
+- 2026-12-16 功能文档 checkpoint。英文 README 保留安装和快速上手步骤，新增中文版[功能与使用指南](../../docs/usage.md)，集中记录现有菜单、权限、跨屏切换及故障排查。需求和设计指向当前指南，保留已批准方案及其历史记录。指南分别说明复制错误到本机剪贴板及仍在计划中的跨设备剪贴板同步。
 
 - 2026-12-16 安装信息和菜单 checkpoint。Windows 安装注册项和 EXE 属性显示发布者 ChanningKuo，并在 CI 静默安装时核对版本及发布者。macOS 使用 Finder 支持的版权字段和应用包版本。双端把作者和版本放在退出项上方。macOS 错误行的复制按钮随原生菜单宽度调整位置，保持右侧边距。Swift 自检、20 次菜单循环、ARM64 DMG 及包内字段、Rust 四项检查和 Swift/Rust 回环通过。当前 Mac 缺少 MSVC SDK 头文件，Windows 安装和桌面显示待验证。
 

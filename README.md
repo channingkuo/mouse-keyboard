@@ -2,7 +2,15 @@
 
 Share one keyboard and mouse between two computers on the same local network. Move the pointer across a configured screen edge to control the other computer, then move it back across the same boundary to return. Either computer can act as the controller.
 
-Mouse Keyboard supports keyboard input, pointer movement, mouse buttons, and scrolling. It uses one primary display per computer and one active controller–receiver session. Clipboard synchronization is planned.
+## Features
+
+- **Keyboard and mouse sharing.** Forward keystrokes, pointer movement, left/right/middle mouse buttons, and vertical or horizontal scrolling between macOS and Windows computers. Either platform can be the **Controller** or **Receiver**.
+- **Two ways to switch.** Cross any configured edge of the primary display, with proportional mapping or alignment to a shared corner. Double-press **Esc** within 350 ms to switch directly and place the pointer at the center of the destination display. A macOS controller hides its pointer while you control the receiver and restores it when you return.
+- **LAN pairing.** Discover devices on the same IPv4 LAN or add one by IP. Compare and approve the pairing code on both computers. Saved pairings let you select an authorized peer or remove it later. Sharing uses one active controller–receiver session and one primary display per computer.
+- **Native menus and preferences.** Use the macOS menu bar or Windows system tray to check sharing status, rename the device, change UDP ports, switch between Simplified Chinese and English, and configure launch at login on supported systems. Select the version and author row to open the project repository.
+- **Pause and diagnostics.** Pause sharing from the menu or with the emergency shortcut. The app releases forwarded keys and buttons when sharing stops or the connection is lost. Select **Copy** next to an error to copy its complete text to the local clipboard.
+
+Clipboard synchronization for text and images is planned. See the [Chinese user guide](docs/usage.md) for setup, screen alignment, and troubleshooting.
 
 ## Install
 
@@ -10,24 +18,24 @@ Get the installer for each computer from [GitHub Releases](https://github.com/ch
 
 | Platform | Installer | Where to open the app |
 | --- | --- | --- |
-| macOS on Apple Silicon | `macos-arm64.dmg` | Drag **Mouse Keyboard** into Applications, launch it, and click the keyboard icon in the menu bar. |
-| macOS on Intel | `macos-x86_64.dmg` | Drag **Mouse Keyboard** into Applications, launch it, and click the keyboard icon in the menu bar. |
-| Windows x64 | `windows-x86_64-setup.exe` | Run the per-user installer, launch **Mouse Keyboard** from the Start menu, and open the keyboard icon in the system tray. |
+| macOS on Apple Silicon | `mouse-keyboard-v<version>-macos-arm64.dmg` | Drag **Mouse Keyboard** into Applications, launch it, and click the keyboard icon in the menu bar. |
+| macOS on Intel | `mouse-keyboard-v<version>-macos-x86_64.dmg` | Drag **Mouse Keyboard** into Applications, launch it, and click the keyboard icon in the menu bar. |
+| Windows x64 | `mouse-keyboard-v<version>-windows-x86_64-setup.exe` | Run the per-user installer, launch **Mouse Keyboard** from the Start menu, and open the keyboard icon in the system tray. |
 
-The Swift package targets macOS 12 and later. **Open at login** is available in the installed macOS app on macOS 13 and later, and in the Windows tray menu. macOS installers are ad hoc signed and distributed without notarization. Windows installers are unsigned.
+The Swift package targets macOS 12. The minimum macOS version of each DMG comes from its packaged executable. **Open at login** is available in the installed macOS app on macOS 13 and later, and in the Windows tray menu. macOS installers are ad hoc signed and distributed without notarization. Windows installers are unsigned. The Windows installer identifies ChanningKuo as the publisher in the executable metadata and installed-app entry.
 
 ## Pair and share
 
 1. Open Mouse Keyboard on both computers while they are on the same IPv4 LAN. The first-run menus use Simplified Chinese. Select **Language → English** in the preferences section to follow the labels below. The selection is saved.
 2. Under **Role**, choose **Controller** on the computer whose keyboard and mouse you will use. Choose **Receiver** on the other computer.
-3. On one computer, select **Allow pairing**. On the other, select **Scan local network** and choose the device when it appears. If discovery is unavailable, use **Add by IP…** and enter the other computer's IPv4 address and its pairing port if needed.
+3. On one computer, select **Allow pairing**. On the other, select **Scan local network**, then choose the device under **LAN Devices**. If discovery is unavailable, use **Add by IP…** and enter the other computer's IPv4 address and its pairing port if needed.
 4. Compare the entire pairing code on both screens. If the codes match, select **Codes match · Approve** on both computers.
 5. On the controller, select the paired computer under **Target**. On the receiver, select the paired controller under **Controller**. Set **Screen edge** and **Screen alignment** on the controller. **Proportional** maps the full edge. Top, bottom, left, or right alignment limits crossing to the overlapping part of the edge.
 6. Select **Enable sharing** on both computers and close both menus. Move the controller's pointer past the configured screen edge, or press **Esc** twice within 350 ms on the controller to switch directly between the two computers. To pause sharing from the controller, press **Control + Option + Esc** on macOS or **Ctrl + Alt + Esc** on Windows.
 
 ## Permissions and connectivity
 
-- **macOS.** Use **System permissions** to grant the requested input permissions. The controller uses Accessibility and Input Monitoring. Reopen the menu to refresh permission status before trying sharing again.
+- **macOS.** Use **System permissions** to grant Accessibility on both roles and Input Monitoring on the controller. Reopen the menu to refresh permission status before trying sharing again.
 - **Windows.** Use **System permissions** to open Windows Firewall settings. If discovery or pairing fails, check whether the firewall permits Mouse Keyboard on the active network.
 - **Ports.** The default UDP ports are 47833 for discovery, 47834 for pairing, and 47835 for input. Both computers must use the same discovery port. Use **Change default ports…** to resolve conflicts. Choose three distinct ports between 1024 and 65535. Changing ports stops current sharing and pairing attempts and keeps saved pairings.
 - **Temporary pause.** Close open Mouse Keyboard menus and edit dialogs before crossing the edge. Verify that both computers still have **Enable sharing** checked after closing the menus.
@@ -72,7 +80,7 @@ The [release workflow](.github/workflows/ci.yml) builds both macOS DMGs and the 
 | [`macos/`](macos/) | Swift app and native macOS integration |
 | [`windows/`](windows/) | Win32 app, Rust core, and Windows platform adapters |
 | [`protocol/`](protocol/) | LAN protocol specification and interoperability tests |
-| [`docs/`](docs/) | Requirements, design records, and validation notes |
+| [`docs/`](docs/) | User guide, requirements, design records, and validation notes |
 
 ## License
 
