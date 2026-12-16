@@ -1,15 +1,16 @@
-name: CI and release
+name: Release
 
 on:
   push:
-  pull_request:
-  workflow_dispatch:
+    branches: [release]
 
 permissions:
   contents: read
 
 jobs:
   version:
+    # Creating the release branch establishes the baseline for later releases.
+    if: github.event.created == false && github.event.deleted == false
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -17,14 +18,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Read version and require an increase for each commit on main
+      - name: Check the release version and notes
         id: version
         env:
-          PUSH_BEFORE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before || '' }}
-        run: python3 scripts/version.py >> "$GITHUB_OUTPUT"
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          version_output=$(python3 scripts/version.py)
+          notes=".github/release-notes/v${version_output#version=}.md"
+          if ! grep -q '[^[:space:]]' "$notes"; then
+            echo "::error::Write version-specific release notes in $notes before releasing."
+            exit 1
+          fi
+          echo "$version_output" >> "$GITHUB_OUTPUT"
 
   interop:
     name: Swift and Windows protocol tests
+    needs: version
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -94,7 +104,6 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [version, check, interop]
     runs-on: ubuntu-latest
     permissions:
@@ -126,6 +135,7 @@ jobs:
             code=$?
             if (( code != 2 )); then exit "$code"; fi
           fi
+          notes="$PWD/.github/release-notes/$tag.md"
           cd dist
           assets=(
             "mouse-keyboard-$tag-macos-arm64.dmg"
@@ -135,4 +145,5 @@ jobs:
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           gh release create "$tag" "${assets[@]}" SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Mouse Keyboard $tag" --generate-notes
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Mouse Keyboard $tag" \
+            --notes-file "$notes" --generate-notes

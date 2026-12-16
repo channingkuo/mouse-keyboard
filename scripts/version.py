@@ -1,4 +1,4 @@
-"""Check the workspace version at each commit being published to main."""
+"""Check workspace version increases along the release branch's first-parent history."""
 import os
 import re
 import subprocess

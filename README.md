@@ -73,7 +73,7 @@ On an interactive Windows desktop, run `cargo run -p mouse-keyboard --release --
 
 Run `bash protocol/test.sh` on a Mac with Swift and Rust installed to test pairing and input messages between the Swift and Rust implementations using loopback connections and synthetic input. Real keyboard and pointer behavior still needs an interactive two-computer test.
 
-The [release workflow](.github/workflows/ci.yml) builds both macOS DMGs and the Windows x64 NSIS installer. It publishes a versioned release for a push to `main` after the three packaging jobs and the protocol test pass. The version comes from the root `Cargo.toml`.
+Prepare [version-specific release notes](.github/release-notes/README.md) for the version in the root `Cargo.toml`. Merge the prepared changes from `main` into `release` and push `release` to `origin`. An update to the remote `release` branch runs the [release workflow](.github/workflows/ci.yml). It publishes the macOS Apple Silicon and Intel DMGs, the Windows x64 NSIS installer, and SHA-256 checksums after the platform and protocol checks pass.
 
 | Directory | Contents |
 | --- | --- |
