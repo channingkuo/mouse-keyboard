@@ -10,6 +10,7 @@ private final class Command: NSMenuItem {
 
 @MainActor
 final class SharingMenu {
+  private static let repository = URL(string: "https://github.com/channingkuo/mouse-keyboard")!
   private let menuWidth: CGFloat = 280
   let model: Model
   init(model: Model) { self.model = model }
@@ -91,6 +92,8 @@ final class SharingMenu {
       x: inset + textWidth + gap, y: (height - buttonSize.height) / 2,
       width: buttonSize.width, height: buttonSize.height)
     let view = NSView(frame: NSRect(x: 0, y: 0, width: menuWidth, height: height))
+    view.autoresizingMask = [.width]
+    button.autoresizingMask = [.minXMargin]
     view.addSubview(text)
     view.addSubview(button)
     item.view = view
@@ -124,9 +127,15 @@ final class SharingMenu {
       precondition(menu.size.width == normalWidth)
     }
     precondition(heights[0] < heights[1] && heights[1] == heights[2])
-    for (item, message) in zip(menu.items.suffix(3), [short, threeLines, long]) {
-      guard let button = item.view?.subviews.last as? NSButton
+    label(menu, String(repeating: "Wide menu title ", count: 4))
+    let wideWidth = menu.size.width
+    precondition(wideWidth > normalWidth)
+    for (item, message) in zip(menu.items.dropLast().suffix(3), [short, threeLines, long]) {
+      guard let view = item.view, let button = view.subviews.last as? NSButton
       else { preconditionFailure("Missing copy button") }
+      let rightInset = view.bounds.maxX - button.frame.maxX
+      view.setFrameSize(NSSize(width: wideWidth, height: view.frame.height))
+      precondition(abs(view.bounds.maxX - button.frame.maxX - rightInset) < 0.5)
       button.performClick(nil)
       precondition(pasteboard.string(forType: .string) == message)
     }
@@ -232,6 +241,15 @@ final class SharingMenu {
     connections(menu)
     menu.addItem(.separator())
     preferences(menu)
+    let author = Bundle.main.object(forInfoDictionaryKey: "MouseKeyboardAuthor") as? String
+      ?? "ChanningKuo"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    let versionLabel = version.map { t("版本", "Version") + " " + $0 }
+      ?? t("开发构建", "Development build")
+    let openError = t("无法打开 GitHub 仓库", "Could not open the GitHub repository")
+    row(menu, versionLabel + " · " + author) { [model] in
+      if !NSWorkspace.shared.open(Self.repository) { model.problem = openError }
+    }
     menu.addItem(.separator())
     row(menu, t("退出 Mouse Keyboard", "Quit Mouse Keyboard"), key: "q") { NSApp.terminate(nil) }
   }

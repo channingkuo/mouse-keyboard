@@ -1,4 +1,6 @@
 Unicode true
+!define PUBLISHER "ChanningKuo"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MouseKeyboard"
 Name "Mouse Keyboard"
 OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\Mouse Keyboard"
@@ -7,6 +9,8 @@ Icon "..\assets\app-icon.ico"
 UninstallIcon "..\assets\app-icon.ico"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Mouse Keyboard"
+VIAddVersionKey "CompanyName" "${PUBLISHER}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 ChanningKuo and mykvm contributors"
 VIAddVersionKey "FileDescription" "Mouse Keyboard Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
@@ -27,10 +31,11 @@ installed:
     File "..\LICENSE"
     WriteUninstaller "$INSTDIR\uninstall.exe"
     CreateShortcut "$SMPROGRAMS\Mouse Keyboard.lnk" "$INSTDIR\mouse-keyboard.exe"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MouseKeyboard" "DisplayName" "Mouse Keyboard"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MouseKeyboard" "DisplayVersion" "${VERSION}"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MouseKeyboard" "DisplayIcon" "$INSTDIR\mouse-keyboard.exe"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MouseKeyboard" "UninstallString" '"$INSTDIR\uninstall.exe"'
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Mouse Keyboard"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\mouse-keyboard.exe"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
 SectionEnd
 
 Section "Uninstall"
@@ -45,5 +50,5 @@ removed:
     Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
     Delete "$INSTDIR\uninstall.exe"
     RMDir "$INSTDIR"
-    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MouseKeyboard"
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
 SectionEnd

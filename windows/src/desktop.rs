@@ -11,7 +11,10 @@ use windows_sys::Win32::{
         Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
         Ole::CF_UNICODETEXT,
     },
-    UI::{Shell::NIN_SELECT, WindowsAndMessaging::*},
+    UI::{
+        Shell::{ShellExecuteW, NIN_SELECT},
+        WindowsAndMessaging::*,
+    },
 };
 
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -132,6 +135,27 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
                     Some(menu::Action::Firewall) => permissions::open(hwnd, language)
                         .err()
                         .map(|error| error.to_string()),
+                    Some(menu::Action::OpenRepository) => {
+                        let status = unsafe {
+                            ShellExecuteW(
+                                hwnd,
+                                wide("open").as_ptr(),
+                                wide(env!("CARGO_PKG_REPOSITORY")).as_ptr(),
+                                ptr::null(),
+                                ptr::null(),
+                                SW_SHOWNORMAL,
+                            )
+                        } as isize;
+                        if status <= 32 {
+                            Some(t(
+                                language,
+                                "无法打开 GitHub 仓库",
+                                "Could not open the GitHub repository",
+                            ))
+                        } else {
+                            problem
+                        }
+                    }
                     Some(menu::Action::CopyError(row)) => {
                         if let Err(error) = copy_error(hwnd, &row.message) {
                             report(

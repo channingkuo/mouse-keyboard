@@ -25,6 +25,7 @@ pub enum Action {
     Edit(Editor),
     Startup(bool),
     Firewall,
+    OpenRepository,
     CopyError(Rc<MenuText>),
     Quit,
 }
@@ -379,6 +380,18 @@ fn populate(
     connections(m, root, s)?;
     m.separator(root)?;
     preferences(m, root, s, startup)?;
+    m.row(
+        root,
+        &format!(
+            "{} {} · {}",
+            tr("版本", "Version"),
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_AUTHORS"),
+        ),
+        false,
+        true,
+        Action::OpenRepository,
+    )?;
     m.separator(root)?;
     m.row(
         root,

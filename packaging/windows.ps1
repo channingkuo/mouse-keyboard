@@ -24,8 +24,18 @@ if ($env:CI -eq 'true') {
     if ((Get-FileHash $binary).Hash -ne (Get-FileHash $installed).Hash) {
         throw 'Installer payload does not match the checked executable'
     }
+    $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MouseKeyboard'
+    $metadata = Get-ItemProperty -LiteralPath $registration
+    if ($metadata.Publisher -ne 'ChanningKuo' -or $metadata.DisplayVersion -ne $Version) {
+        throw 'Uninstall registration has incorrect publisher or version'
+    }
+    foreach ($exe in @($output, $installed)) {
+        if ((Get-Item -LiteralPath $exe).VersionInfo.CompanyName -ne $metadata.Publisher) {
+            throw "Executable publisher does not match uninstall registration: $exe"
+        }
+    }
     $uninstall = Start-Process -FilePath (Join-Path $testDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
-    if ($uninstall.ExitCode -ne 0 -or (Test-Path $installed)) {
+    if ($uninstall.ExitCode -ne 0 -or (Test-Path $installed) -or (Test-Path $registration)) {
         throw 'Silent uninstaller smoke test failed'
     }
 }

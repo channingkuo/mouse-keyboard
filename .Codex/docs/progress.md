@@ -1,6 +1,6 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-16（将未配对设备移入双端原生菜单的「局域网设备」子菜单）。
+最后更新：2026-12-16（0.4.5 安装信息与双端菜单仓库入口）。
 
 ## 当前状态
 
@@ -9,6 +9,10 @@
 本机 Swift 自检、菜单 20 次开关、Swift 双端及 Swift 和 Windows Rust 核心双向回环、16 项核心测试与 Windows x64 目标 Clippy 通过。ARM 和 Intel 镜像校验通过。本地 Intel 包最低 macOS 13，尚未运行。Windows 安装包、双机键鼠和权限实测待验收。见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。
 
 ## 已完成
+
+- 2026-12-16 安装信息和菜单 checkpoint。Windows 安装注册项和 EXE 属性显示发布者 ChanningKuo，并在 CI 静默安装时核对版本及发布者。macOS 使用 Finder 支持的版权字段和应用包版本。双端把作者和版本放在退出项上方。macOS 错误行的复制按钮随原生菜单宽度调整位置，保持右侧边距。Swift 自检、20 次菜单循环、ARM64 DMG 及包内字段、Rust 四项检查和 Swift/Rust 回环通过。当前 Mac 缺少 MSVC SDK 头文件，Windows 安装和桌面显示待验证。
+
+- 2026-12-16 版本 0.4.5 checkpoint。双端将版本与作者行设为仓库入口，使用系统默认浏览器打开项目 GitHub 页面。保留单行布局，用户可以从版本信息直接找到对应源码与发布记录。Rust 四项检查及协议回环通过。Windows 安装注册项和 EXE 版本资源由发布 CI 的静默安装测试校验，Windows 桌面点击待实机验证。
 
 - 2026-12-16 双击 Esc 切换 checkpoint（[#5](https://github.com/channingkuo/mouse-keyboard/issues/5)）。macOS 与 Windows 控制端在会话开放时识别 350 毫秒内的两次独立按下，光标落在目标主屏中央，以绕过边缘和布局对齐的限制。第一下保留正常 Esc 行为，触发切换的第二下及对应释放由控制端接管。复用原有输入会话和释放逻辑，局域网协议保持兼容。候选版本 0.4.4，双机实机验收待完成。
 

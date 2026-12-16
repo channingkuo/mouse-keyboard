@@ -33,6 +33,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
+    <key>NSHumanReadableCopyright</key><string>© 2026 ChanningKuo and mykvm contributors</string>
+    <key>MouseKeyboardAuthor</key><string>ChanningKuo</string>
     <key>LSMinimumSystemVersion</key><string>$minimum</string>
     <key>LSUIElement</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>Discover and connect to your paired devices on the local network.</string>
