@@ -49,7 +49,7 @@ bash protocol/test.sh
 - 新行为先明确验收条件和必要测试。提交前运行 README 中的四项 Rust 检查及受影响端的检查。分别记录 CI 编译、回环测试与实机验证结果。
 - GitHub 命令显式指定 `channingkuo/mouse-keyboard`，推送显式指定 `origin`。
 - 提交使用 Conventional Commits。每次提交提高根 `Cargo.toml` 的 workspace 版本并同步 `Cargo.lock`。
-- 发布前按 [v0.3.3](https://github.com/channingkuo/mouse-keyboard/releases/tag/v0.3.3) 的结构准备[版本说明](.github/release-notes/README.md)，写明功能与修复的具体影响，注明贡献者并链接相关 PR 或 Issue。发布工作流只在已有远端 `release` 分支收到推送时执行验证、打包和发布。准备完毕后把 `main` 的待发布内容合并到 `release` 并推送；合并已有说明的版本时沿用该版本号。
+- 发布前按 [v0.3.3](https://github.com/channingkuo/mouse-keyboard/releases/tag/v0.3.3) 的结构准备[版本说明](.github/release-notes/README.md)，写明功能与修复的具体影响，注明贡献者并链接相关 PR 或 Issue。准备完毕后将 `main` 的待发布内容通过 PR 合并到受保护的 `release` 分支，沿用已准备的版本号。发布工作流在合并后验证、打包和发布。
 - 项目当前无需 Node。新增 Node 工具时使用 pnpm。
 
 全局规范见 `~/.Codex/AGENTS.md`。
