@@ -5,7 +5,7 @@ import Network
 // The network callbacks, menu and event tap share the main dispatch queue.
 // Authentication runs on the Security framework's verification queue.
 final class Model {
-  private(set) var state = Snapshot() { didSet { updated?() } }
+  private(set) var state: Snapshot { didSet { updated?() } }
   var problem: String? { didSet { updated?() } }
   var updated: (() -> Void)?
   private(set) var portErrors = [String]() { didSet { updated?() } }
@@ -37,6 +37,8 @@ final class Model {
   private var now: Double { ProcessInfo.processInfo.systemUptime }
   private var device: Device { Device(id: deviceID, name: profile.name, role: profile.role) }
   private var controller: Bool { profile.role == "Server" }
+
+  init(state: Snapshot = Snapshot()) { self.state = state }
 
   func start() {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in

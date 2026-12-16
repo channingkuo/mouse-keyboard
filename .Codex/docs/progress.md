@@ -1,6 +1,6 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-16（统一 macOS 和 Windows 托盘菜单的长错误显示）。
+最后更新：2026-12-16（将未配对设备移入双端原生菜单的「局域网设备」子菜单）。
 
 ## 当前状态
 
@@ -9,6 +9,8 @@
 本机 Swift 自检、菜单 20 次开关、Swift 双端及 Swift 和 Windows Rust 核心双向回环、16 项核心测试与 Windows x64 目标 Clippy 通过。ARM 和 Intel 镜像校验通过。本地 Intel 包最低 macOS 13，尚未运行。Windows 安装包、双机键鼠和权限实测待验收。见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。
 
 ## 已完成
+
+- 2026-12-16 局域网设备菜单 checkpoint（[#6](https://github.com/channingkuo/mouse-keyboard/issues/6)）。双端将未配对设备收进同一个子菜单，主菜单中的刷新和按 IP 添加保持可用。沿用现有配对命令和角色限制，列表为空时将子菜单置灰。macOS 发布构建、自检、原生菜单中英文回归及 20 次开关、Rust 四项检查、Windows x64 目标 Clippy 和协议回环通过。Windows 桌面及物理双机配对待实测。
 
 - 2026-12-16 Windows 错误菜单 checkpoint（[#4](https://github.com/channingkuo/mouse-keyboard/issues/4)）。菜单使用 280 个逻辑像素作为宽度基准，端口行使用紧凑小字号。错误行按 Win32 菜单字体测量并在第三行末尾省略，选择右侧「复制」可将该行的完整原文写入 Windows 剪贴板。保留原生菜单命令分发，键盘也能激活复制。Rust 四项检查和 Windows x64 目标 Clippy 通过。新增换行测试覆盖短文、恰好三行、显式换行、无空格长文和 UTF-16 代理对。Windows 实机未验证菜单外观和剪贴板。
 

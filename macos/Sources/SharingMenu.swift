@@ -132,6 +132,38 @@ final class SharingMenu {
     }
   }
 
+  static func checkLANDevices() {
+    var state = Snapshot()
+    state.ready = true
+    state.role = "Server"
+    let roles = ["Client", "Server", "Unselected", "Client"]
+    state.candidates = roles.enumerated().map { index, role in
+      Snapshot.Peer(
+        id: "device-\(index)", name: "Device \(index)", role: role,
+        address: "192.0.2.\(index + 1):47834")
+    }
+    state.peers = [state.candidates[3]]
+    for language in ["Chinese", "English"] {
+      state.language = language
+      let menu = NSMenu()
+      menu.autoenablesItems = false
+      SharingMenu(model: Model(state: state)).populate(menu)
+      let entries = menu.items.filter { $0.title == state.t("局域网设备", "LAN Devices") }
+      precondition(entries.count == 1 && entries[0].isEnabled)
+      let devices = entries[0].submenu?.items ?? []
+      precondition(devices.map(\.title) == [
+        "Device 0 · 192.0.2.1:47834", "Device 1 · 192.0.2.2:47834", "Device 2 · 192.0.2.3:47834",
+      ])
+      precondition(devices.map(\.isEnabled) == [true, false, false])
+      precondition(!menu.items.contains { $0.title.hasPrefix("Device ") })
+      for title in [state.t("刷新局域网设备", "Scan local network"), state.t("按 IP 添加…", "Add by IP…")] {
+        precondition(menu.item(withTitle: title)?.isEnabled == true)
+      }
+      let target = menu.item(withTitle: state.t("目标设备", "Target"))?.submenu
+      precondition(target?.items.map(\.title) == ["Device 3"])
+    }
+  }
+
   private func submenu(_ menu: NSMenu, _ title: String, enabled: Bool = true) -> NSMenu {
     let child = NSMenu(title: title)
     child.autoenablesItems = false
@@ -213,9 +245,11 @@ final class SharingMenu {
     } else if s.pairing.phase == "idle" {
       row(menu, t("允许对方发起配对", "Allow pairing")) { [model] in model.send("arm") }
       row(menu, t("刷新局域网设备", "Scan local network")) { [model] in model.send("scan") }
-      for peer in s.candidates where !s.peers.contains(where: { $0.id == peer.id }) {
+      let candidates = s.candidates.filter { peer in !s.peers.contains { $0.id == peer.id } }
+      let devices = submenu(menu, t("局域网设备", "LAN Devices"), enabled: !candidates.isEmpty)
+      for peer in candidates {
         row(
-          menu, peer.name + " · " + (peer.address ?? ""),
+          devices, peer.name + " · " + (peer.address ?? ""),
           enabled: peer.role != s.role && peer.role != "Unselected"
         ) { [model] in model.send("pair", peer.id) }
       }

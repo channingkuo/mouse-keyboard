@@ -440,16 +440,24 @@ fn connections(m: &mut Menu, root: HMENU, s: &Snapshot) -> io::Result<()> {
                     true,
                     Action::Run(Command::Scan),
                 )?;
-                for peer in &s.candidates {
-                    if !s.peers.iter().any(|paired| paired.id == peer.id) {
-                        m.row(
-                            root,
-                            &format!("{} · {}", peer.name, peer.address),
-                            false,
-                            peer.role != s.role && peer.role != Role::Unselected,
-                            Action::Run(Command::Pair(peer.address, Some(peer.id))),
-                        )?;
-                    }
+                let mut candidates = s
+                    .candidates
+                    .iter()
+                    .filter(|peer| !s.peers.iter().any(|paired| paired.id == peer.id))
+                    .peekable();
+                let devices = m.submenu(
+                    root,
+                    &tr("局域网设备", "LAN Devices"),
+                    candidates.peek().is_some(),
+                )?;
+                for peer in candidates {
+                    m.row(
+                        devices,
+                        &format!("{} · {}", peer.name, peer.address),
+                        false,
+                        peer.role != s.role && peer.role != Role::Unselected,
+                        Action::Run(Command::Pair(peer.address, Some(peer.id))),
+                    )?;
                 }
                 m.row(
                     root,

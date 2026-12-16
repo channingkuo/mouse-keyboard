@@ -70,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     NSApp.mainMenu = menu
     if CommandLine.arguments.contains("--menu-smoke") {
       sharingMenu.checkErrorRows()
+      SharingMenu.checkLANDevices()
       model.problem = String(repeating: "Unable to connect to the target device. ", count: 20)
       refresh()
       DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.smoke(20) }
@@ -83,7 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   // Exercise the real status item without opening sockets or loading user data.
   private func smoke(_ remaining: Int) {
     if remaining == 0 {
-      print("Error rows and 20 menu cycles OK")
+      print("Error rows, LAN devices, and 20 menu cycles OK")
       NSApp.terminate(nil)
       return
     }
