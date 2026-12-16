@@ -30,8 +30,12 @@ if ($env:CI -eq 'true') {
         throw 'Uninstall registration has incorrect publisher or version'
     }
     foreach ($exe in @($output, $installed)) {
-        if ((Get-Item -LiteralPath $exe).VersionInfo.CompanyName -ne $metadata.Publisher) {
+        $versionInfo = (Get-Item -LiteralPath $exe).VersionInfo
+        if ($versionInfo.CompanyName -ne $metadata.Publisher) {
             throw "Executable publisher does not match uninstall registration: $exe"
+        }
+        if ($versionInfo.LegalCopyright -cne 'Copyright (c) 2026 ChanningKuo') {
+            throw "Executable has incorrect copyright metadata: $exe"
         }
     }
     $uninstall = Start-Process -FilePath (Join-Path $testDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru

@@ -9,7 +9,7 @@ fn main() {
             .set("FileDescription", "Mouse Keyboard")
             .set(
                 "LegalCopyright",
-                "Copyright (c) 2026 ChanningKuo and mykvm contributors",
+                concat!("Copyright (c) 2026 ", env!("CARGO_PKG_AUTHORS")),
             )
             .compile()
             .expect("embed application resources");
