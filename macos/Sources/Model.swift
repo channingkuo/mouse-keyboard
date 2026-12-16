@@ -457,7 +457,7 @@ final class Model {
       guard let self, let s, self.session === s else { return }
       try self.desktop.configure(s, layout: self.state.layout)
       self.state.status = s.active ? "connected" : "paused"
-      self.state.detail = peer.name
+      self.state.detail = .peer(peer.name)
     }
     s.inject = { [weak self] event in try self?.desktop.apply(event) }
     s.failed = { [weak self, weak s] error in
@@ -466,7 +466,7 @@ final class Model {
       self.session = nil
       self.retry = self.now + 2
       self.state.status = self.controller ? "failed" : "listening"
-      self.state.detail = error.localizedDescription
+      self.state.detail = .error(error.localizedDescription)
     }
     s.start()
   }

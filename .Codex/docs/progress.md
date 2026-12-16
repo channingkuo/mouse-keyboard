@@ -1,6 +1,6 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-15（修复 macOS 主控跨屏后的光标显示）。
+最后更新：2026-12-16（统一 macOS 和 Windows 托盘菜单的长错误显示）。
 
 ## 当前状态
 
@@ -9,6 +9,10 @@
 本机 Swift 自检、菜单 20 次开关、Swift 双端及 Swift 和 Windows Rust 核心双向回环、16 项核心测试与 Windows x64 目标 Clippy 通过。ARM 和 Intel 镜像校验通过。本地 Intel 包最低 macOS 13，尚未运行。Windows 安装包、双机键鼠和权限实测待验收。见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。
 
 ## 已完成
+
+- 2026-12-16 Windows 错误菜单 checkpoint（[#4](https://github.com/channingkuo/mouse-keyboard/issues/4)）。菜单使用 280 个逻辑像素作为宽度基准，端口行使用紧凑小字号。错误行按 Win32 菜单字体测量并在第三行末尾省略，选择右侧「复制」可将该行的完整原文写入 Windows 剪贴板。保留原生菜单命令分发，键盘也能激活复制。Rust 四项检查和 Windows x64 目标 Clippy 通过。新增换行测试覆盖短文、恰好三行、显式换行、无空格长文和 UTF-16 代理对。Windows 实机未验证菜单外观和剪贴板。
+
+- 2026-12-16 macOS 菜单错误显示 checkpoint（[#4](https://github.com/channingkuo/mouse-keyboard/issues/4)）。顶部菜单以 280 pt 为基础宽度，端口行采用紧凑间距和系统小字号，避免端口信息撑宽菜单。错误使用定宽原生视图，预览最多三行，超出部分使用 `...`，复制按钮使用对应的原始错误文本。会话详情明确区分设备名和错误，覆盖接收端监听状态下的断线错误。示例截图实测宽 280 pt。Swift 发布构建、自检、原生菜单 20 次开关、错误行布局及隔离剪贴板复制检查、Rust 四项检查及协议回环通过。未手动点击实机菜单。
 
 - 2026-12-15 M3 光标切换 checkpoint（[#2](https://github.com/channingkuo/mouse-keyboard/issues/2)）。Mac 主控切出时先冻结并隐藏光标，返回前先定位到本机屏幕内，恢复鼠标跟随并显示。暂停、断线和退出共用恢复逻辑。后台探针确认 Quartz 可返回隐藏成功但光标仍可见，因此运行时解析 WindowServer 的后台光标控制接口，并配对每次隐藏与显示。保留默认跨屏落点按边长比例映射，四方向自检覆盖不同屏幕尺寸和接收屏内相对位移。macOS 生产构建和自检、后台隐藏与返回/停止探针、Rust 四项检查、双向 Swift/Rust 及 Swift 双端协议回环通过。Mac 与 Windows 双机联动待实测。
 

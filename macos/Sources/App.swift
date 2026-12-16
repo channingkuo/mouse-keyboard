@@ -10,10 +10,14 @@ struct Snapshot {
     var name, code: String?
     var token: UInt64?
   }
+  enum Detail {
+    case peer(String)
+    case error(String)
+  }
   var ports = Ports()
   var ready = false, enabled = false
   var name = "", role = "Unselected", language = "Chinese", status = "off"
-  var detail: String?
+  var detail: Detail?
   var addresses = [String]()
   var peers = [Peer](), candidates = [Peer]()
   var pairing = PairState()
@@ -65,6 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.items[1].submenu = edit
     NSApp.mainMenu = menu
     if CommandLine.arguments.contains("--menu-smoke") {
+      sharingMenu.checkErrorRows()
+      model.problem = String(repeating: "Unable to connect to the target device. ", count: 20)
       refresh()
       DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.smoke(20) }
       return
@@ -77,14 +83,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   // Exercise the real status item without opening sockets or loading user data.
   private func smoke(_ remaining: Int) {
     if remaining == 0 {
-      print("20 menu cycles OK")
+      print("Error rows and 20 menu cycles OK")
       NSApp.terminate(nil)
       return
     }
     let timer = Timer(timeInterval: 0.1, repeats: false) { _ in
       MainActor.assumeIsolated {
         guard self.tracking, let menu = self.item.menu,
-          menu.items.contains(where: { $0.title.contains("47833") })
+          menu.items.contains(where: { $0.title.contains("47833") }),
+          menu.items.contains(where: { $0.view != nil })
         else { exit(1) }
         menu.cancelTracking()
       }

@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import ServiceManagement
 
 @MainActor
@@ -9,6 +10,7 @@ private final class Command: NSMenuItem {
 
 @MainActor
 final class SharingMenu {
+  private let menuWidth: CGFloat = 280
   let model: Model
   init(model: Model) { self.model = model }
   private var s: Snapshot { model.state }
@@ -26,12 +28,107 @@ final class SharingMenu {
     menu.addItem(item)
   }
 
-  private func label(_ menu: NSMenu, _ title: String, error: Bool = false) {
+  private func label(_ menu: NSMenu, _ title: String) {
     let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
     item.isEnabled = false
-    if error {
-      item.attributedTitle = NSAttributedString(
-        string: title, attributes: [.foregroundColor: NSColor.systemRed])
+  }
+
+  // Measure word wrapping before replacing overflow with a literal three-dot suffix.
+  private func errorPreview(_ message: String, width: CGFloat, font: NSFont) -> String {
+    let source = message as NSString
+    let attributes: [NSAttributedString.Key: Any] = [.font: font]
+    let typesetter = CTTypesetterCreateWithAttributedString(
+      NSAttributedString(string: message, attributes: attributes))
+    var start = 0
+    var lines = [String]()
+    for _ in 0..<3 {
+      let length = CTTypesetterSuggestLineBreak(typesetter, start, Double(width))
+      if start + length >= source.length { return message }
+      lines.append(source.substring(with: NSRange(location: start, length: length))
+        .trimmingCharacters(in: .whitespacesAndNewlines))
+      start += length
+    }
+    var last = lines.removeLast()
+    while (last + "...").size(withAttributes: attributes).width > width {
+      last.removeLast()
+    }
+    lines.append(last + "...")
+    return lines.joined(separator: "\n")
+  }
+
+  private func errorRow(_ menu: NSMenu, _ message: String, pasteboard: NSPasteboard = .general) {
+    let title = t("复制错误信息", "Copy error message")
+    let item = Command(title: title, action: #selector(Command.runCommand), keyEquivalent: "")
+    item.target = item
+    item.handler = { [weak menu] in
+      pasteboard.clearContents()
+      pasteboard.setString(message, forType: .string)
+      menu?.cancelTracking()
+    }
+
+    let button = NSButton(
+      title: t("复制", "Copy"), target: item, action: #selector(Command.runCommand))
+    button.bezelStyle = .rounded
+    button.controlSize = .small
+    button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+    button.setAccessibilityLabel(title)
+    let buttonSize = button.fittingSize
+    let inset: CGFloat = 14
+    let gap: CGFloat = 8
+    let rowWidth = menuWidth - 2 * inset
+    let textWidth = rowWidth - buttonSize.width - gap
+    let font = NSFont.menuFont(ofSize: 0)
+    let text = NSTextField(
+      wrappingLabelWithString: errorPreview(message, width: textWidth - 6, font: font))
+    text.font = font
+    text.textColor = .systemRed
+    text.maximumNumberOfLines = 3
+    text.preferredMaxLayoutWidth = textWidth
+    let textHeight = ceil(text.fittingSize.height)
+    let height = max(textHeight, buttonSize.height) + 8
+    text.frame = NSRect(x: inset, y: (height - textHeight) / 2, width: textWidth, height: textHeight)
+    button.frame = NSRect(
+      x: inset + textWidth + gap, y: (height - buttonSize.height) / 2,
+      width: buttonSize.width, height: buttonSize.height)
+    let view = NSView(frame: NSRect(x: 0, y: 0, width: menuWidth, height: height))
+    view.addSubview(text)
+    view.addSubview(button)
+    item.view = view
+    menu.addItem(item)
+  }
+
+  func checkErrorRows() {
+    let menu = NSMenu()
+    menu.autoenablesItems = false
+    populate(menu)
+    let normalWidth = menu.size.width
+    precondition(normalWidth == menuWidth)
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+    let short = "Port in use"
+    let threeLines = "第一行\n第二行\n第三行"
+    let long = String(repeating: "无法连接到目标设备", count: 60)
+    var heights = [CGFloat]()
+    for (message, truncated) in [(short, false), (threeLines, false), (long, true)] {
+      errorRow(menu, message, pasteboard: pasteboard)
+      guard let view = menu.items.last?.view,
+        let label = view.subviews.first as? NSTextField
+      else { preconditionFailure("Missing error label") }
+      if truncated {
+        precondition(label.stringValue.hasSuffix("..."))
+        precondition(label.stringValue.components(separatedBy: "\n").count == 3)
+      } else {
+        precondition(label.stringValue == message)
+      }
+      heights.append(view.frame.height)
+      precondition(menu.size.width == normalWidth)
+    }
+    precondition(heights[0] < heights[1] && heights[1] == heights[2])
+    for (item, message) in zip(menu.items.suffix(3), [short, threeLines, long]) {
+      guard let button = item.view?.subviews.last as? NSButton
+      else { preconditionFailure("Missing copy button") }
+      button.performClick(nil)
+      precondition(pasteboard.string(forType: .string) == message)
     }
   }
 
@@ -57,10 +154,16 @@ final class SharingMenu {
   func populate(_ menu: NSMenu) {
     model.refreshPermissions()
     menu.removeAllItems()
+    menu.minimumWidth = menuWidth
     label(menu, s.name.isEmpty ? "Mouse Keyboard" : s.name)
-    label(menu, [s.summary, s.detail].compactMap { $0 }.joined(separator: " · "))
+    if case .peer(let name) = s.detail {
+      label(menu, s.summary + " · " + name)
+    } else {
+      label(menu, s.summary)
+    }
+    if case .error(let message) = s.detail { errorRow(menu, message) }
     for message in model.portErrors + [model.problem].compactMap({ $0 }) {
-      label(menu, message, error: true)
+      errorRow(menu, message)
     }
     row(
       menu, t("启用键鼠共享", "Enable sharing"), checked: s.enabled,
@@ -143,7 +246,7 @@ final class SharingMenu {
 
   private func preferences(_ menu: NSMenu) {
     label(menu, t("偏好设置", "Preferences"))
-    label(menu, zip(s.portLabels, s.ports.values).map { "\($0) \($1)" }.joined(separator: " · "))
+    portSummary(menu)
     editor(menu, "ports", t("修改默认端口…", "Change default ports…"))
     editor(menu, "rename", t("更改设备名…", "Rename device…"))
     choice(
@@ -197,6 +300,16 @@ final class SharingMenu {
     if let screen = s.screen {
       label(menu, t("主屏幕", "Main display") + "  \(screen.width) × \(screen.height)")
     }
+  }
+
+  private func portSummary(_ menu: NSMenu) {
+    let space = t("", " ")
+    let ports = zip(s.portLabels, s.ports.values).map { "\($0)\(space)\($1)" }
+      .joined(separator: t(" ·", " · "))
+    let item = menu.addItem(withTitle: ports, action: nil, keyEquivalent: "")
+    item.attributedTitle = NSAttributedString(
+      string: ports, attributes: [.font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize)])
+    item.isEnabled = false
   }
 
   private func editor(_ menu: NSMenu, _ key: String, _ title: String) {

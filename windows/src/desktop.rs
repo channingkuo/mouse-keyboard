@@ -4,8 +4,13 @@ use crate::{editor, icon, menu, permissions, startup};
 use mouse_keyboard_core::{Command, Language, Runtime};
 use std::{io, ptr};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
-    System::LibraryLoader::GetModuleHandleW,
+    Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    System::{
+        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+        LibraryLoader::GetModuleHandleW,
+        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        Ole::CF_UNICODETEXT,
+    },
     UI::{Shell::NIN_SELECT, WindowsAndMessaging::*},
 };
 
@@ -73,7 +78,8 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
     let mut tray = icon::Icon::new(hwnd)?;
     if smoke {
         for _ in 0..20 {
-            let menu = menu::build(&Default::default(), Ok(false), None)?;
+            let diagnostic = "Unable to connect to the target device. ".repeat(20);
+            let menu = menu::build(&Default::default(), Ok(false), Some(&diagnostic))?;
             unsafe { SetTimer(hwnd, SMOKE_TIMER, 60, None) };
             if menu.track(hwnd, tray.anchor())?.is_some() {
                 return Err(io::Error::other("Menu smoke expected dismissal").into());
@@ -126,6 +132,18 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
                     Some(menu::Action::Firewall) => permissions::open(hwnd, language)
                         .err()
                         .map(|error| error.to_string()),
+                    Some(menu::Action::CopyError(row)) => {
+                        if let Err(error) = copy_error(hwnd, &row.message) {
+                            report(
+                                hwnd,
+                                &format!(
+                                    "{}: {error}",
+                                    t(language, "无法复制错误信息", "Could not copy error message")
+                                ),
+                            );
+                        }
+                        problem
+                    }
                     None => problem,
                 };
                 runtime.set_configuration_focused(false);
@@ -149,6 +167,40 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn copy_error(hwnd: HWND, message: &str) -> io::Result<()> {
+    let text = wide(message);
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(text.as_slice()));
+        if memory.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| {
+            let target = GlobalLock(memory).cast::<u16>();
+            if target.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            ptr::copy_nonoverlapping(text.as_ptr(), target, text.len());
+            GlobalUnlock(memory);
+            if OpenClipboard(hwnd) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let copied =
+                EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT.into(), memory).is_null();
+            let result = if copied {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            };
+            CloseClipboard();
+            result
+        })();
+        if result.is_err() {
+            GlobalFree(memory);
+        }
+        result
+    }
 }
 
 fn report(hwnd: HWND, message: &str) {
@@ -184,8 +236,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             PostMessageW(hwnd, SHOW_MENU, x as usize, y as isize);
             0
         }
-        WM_MEASUREITEM if wp == 0 => menu::measure_error(hwnd, lp),
-        WM_DRAWITEM if wp == 0 => menu::draw_error(lp),
+        WM_MEASUREITEM if wp == 0 => menu::measure_text(hwnd, lp),
+        WM_DRAWITEM if wp == 0 => menu::draw_text(hwnd, lp),
         WM_TIMER if wp == SMOKE_TIMER => {
             KillTimer(hwnd, SMOKE_TIMER);
             EndMenu();

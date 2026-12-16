@@ -9,6 +9,8 @@ mod glyph;
 mod desktop;
 #[cfg(windows)]
 mod editor;
+#[cfg(any(windows, test))]
+mod error_preview;
 #[cfg(windows)]
 mod icon;
 #[cfg(windows)]
