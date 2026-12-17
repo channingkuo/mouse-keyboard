@@ -5,6 +5,7 @@ import Network
 enum Interop {
   static var discovery: Discovery?
   static var listener: NWListener?
+  static var groups: [ObjectIdentifier: NWConnectionGroup] = [:]
   static var pairing: Pairing?
   static var input: Session?
   static func main() throws {
@@ -29,11 +30,15 @@ enum Interop {
           let peer = try result.get()
           print("paired")
           fflush(stdout)
-          let params = Service.input.parameters(local, pin: peer.fingerprint)
+          let offerV2 = ProcessInfo.processInfo.environment["SWIFT_OFFER_INPUT_V2"] == "1"
+          let supported = offerV2
+            ? ["mouse-keyboard/input/2", Service.input.rawValue] : [Service.input.rawValue]
+          let params = Service.input.parameters(local, pin: peer.fingerprint, protocols: supported)
           func connect(_ c: NWConnection) {
             let session = Session(
               c, controller: outgoing, id: identity.id, peer: peer.id,
-              size: Size(width: 1920, height: 1080), focused: false)
+              size: Size(width: 1920, height: 1080), focused: false,
+              advertisesInputV2: offerV2)
             input = session
             var expected: [Event?] = [
               .Move(x: 65535, y: 123), .Key(code: 65, down: true),
@@ -71,7 +76,7 @@ enum Interop {
               connect(NWConnection(host: "127.0.0.1", port: addr, using: params))
             }
           } else {
-            try listen(addr, params, connect)
+            try listen(addr, params, groupedInput: offerV2, connect)
           }
         } catch {
           fputs("pair: \(error)\n", stderr)
@@ -105,10 +110,28 @@ enum Interop {
     dispatchMain()
   }
   static func listen(
-    _ port: NWEndpoint.Port, _ params: NWParameters, _ accept: @escaping (NWConnection) -> Void
+    _ port: NWEndpoint.Port, _ params: NWParameters, groupedInput: Bool = false,
+    _ accept: @escaping (NWConnection) -> Void
   ) throws {
     let l = try NWListener(using: params, on: port)
-    l.newConnectionHandler = { acceptStream($0, accept) }
+    if groupedInput {
+      l.newConnectionGroupHandler = { group in
+        let id = ObjectIdentifier(group)
+        groups[id] = group
+        group.newConnectionHandler = { acceptStream($0, accept) }
+        group.stateUpdateHandler = { state in
+          switch state {
+          case .cancelled, .failed:
+            groups.removeValue(forKey: id)
+          default:
+            break
+          }
+        }
+        group.start(queue: .main)
+      }
+    } else {
+      l.newConnectionHandler = { acceptStream($0, accept) }
+    }
     l.stateUpdateHandler = {
       if case .ready = $0 {
         print("ready")

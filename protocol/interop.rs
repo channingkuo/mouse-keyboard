@@ -103,18 +103,32 @@ async fn exercise(dial: bool) {
     assert_eq!(lines.recv().await.unwrap(), "paired");
     assert_eq!(peer.id, candidate.id);
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, input);
+    let offer_v2 = std::env::var("RUST_OFFER_INPUT_V2").as_deref() == Ok("1");
+    let protocols: &[&[u8]] = if offer_v2 {
+        &[b"mouse-keyboard/input/2", b"mouse-keyboard/input/1"]
+    } else {
+        &[b"mouse-keyboard/input/1"]
+    };
     let mut channel = if dial {
-        let listener = wire::listen(&id, addr, peer.fingerprint).unwrap();
+        let listener = wire::listen_with_protocols(&id, addr, peer.fingerprint, protocols).unwrap();
         wire::accept(&listener).await.unwrap()
     } else {
         assert_eq!(lines.recv().await.unwrap(), "ready");
         let stranger = Identity::generate().unwrap();
-        if let Ok(mut bad) = wire::dial(&stranger, bind, addr, peer.fingerprint).await {
+        if let Ok(mut bad) =
+            wire::dial_with_protocols(&stranger, bind, addr, peer.fingerprint, protocols).await
+        {
             let _ = wire::write(&mut bad.send, &ToReceiver::Hello(id.id)).await;
             assert!(wire::read::<ToController>(&mut bad.recv).await.is_err());
         }
-        wire::dial(&id, bind, addr, peer.fingerprint).await.unwrap()
+        wire::dial_with_protocols(&id, bind, addr, peer.fingerprint, protocols)
+            .await
+            .unwrap()
     };
+    assert_eq!(
+        channel.negotiated_protocol().as_deref(),
+        Some(b"mouse-keyboard/input/1".as_slice())
+    );
     let events = [
         Event::Move { x: 65535, y: 123 },
         Event::Key {
@@ -136,22 +150,22 @@ async fn exercise(dial: bool) {
         assert!(
             matches!(wire::read(&mut channel.recv).await.unwrap(),ToReceiver::Hello(uuid) if uuid==peer.id)
         );
-        wire::write(
-            &mut channel.send,
-            &ToController::Welcome {
-                id: id.id,
-                size: Size {
-                    width: 1920,
-                    height: 1080,
-                },
-                gate: Gate {
-                    open: true,
-                    epoch: 7,
-                },
+        let mut welcome = serde_json::to_value(ToController::Welcome {
+            id: id.id,
+            size: Size {
+                width: 1920,
+                height: 1080,
             },
-        )
-        .await
+            gate: Gate {
+                open: true,
+                epoch: 7,
+            },
+        })
         .unwrap();
+        if offer_v2 {
+            welcome["Welcome"]["inputV2"] = serde_json::Value::Bool(true);
+        }
+        wire::write(&mut channel.send, &welcome).await.unwrap();
         for expected in events {
             assert!(
                 matches!(wire::read(&mut channel.recv).await.unwrap(),ToReceiver::Input{epoch:7,event} if event==expected)

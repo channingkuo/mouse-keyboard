@@ -13,14 +13,16 @@
 - 默认关闭、双端开启、绑定当前已认证且已选中的输入会话。控制端返回本机和配置窗口临时接管焦点都不会重置剪贴板。任一端暂停、断线、切换设备或关闭功能时撤销当前同步代次。
 - 文本最大 256 KiB UTF-8。PNG 编码与解码后 RGBA 各最大 32 MiB，单边最大 8192 像素，总像素最多 8,388,608。单条目最多文本和位图各一份。
 - 使用合成数据测试，正文与摘要不进日志和配置。任何权限或版本失败均不能退回到未认证传输。
-- 每个提交前验证对应任务，按项目要求同时递增 workspace 版本并同步锁文件。每个阶段记录通过的检查、失败场景及后续决策。
+- 每个提交前验证对应任务。发版时按项目要求递增 workspace 版本并同步锁文件。每个阶段记录通过的检查、失败场景及后续决策。
 
 ## 1. 验证 Swift/Rust 同连接多流与旧版兼容性
 
+当前结果见 [M4 剪贴板传输验证](../../maintenance/009-M4剪贴板传输验证.md)。目标系统时延和实机兼容性待验收。
+
 **文件**　复用 `protocol/Interop.swift`、`protocol/interop.rs`、`protocol/NativeLoop.swift` 与 `protocol/test.sh`。只调整为探针所需的 `macos/Sources/Transport.swift` 和 `windows/crates/core/src/share_transport.rs` 入口。将设计提交的父版本 `bbd178b` 作为冻结的 v1 基线。
 
-- [ ] 在修改前运行 `bash protocol/test.sh`。从冻结版本构建 Swift 和 Rust v1 互通 fixture，保留到临时目录，供新旧端组合验证。记录操作系统版本、Swift 版本、Rust 版本及两种握手方向。
-- [ ] 扩展探针，输入端口同时接受 `mouse-keyboard/input/1` 与 `mouse-keyboard/input/2`。协商 v2 后以输入流作为流 0，随后由两端分别发起二进制流。每端发送一份 32 MiB 的确定性字节序列，校验字节长度及摘要。测试应能确认流使用同一条已认证 QUIC 连接。同一个端口号或地址不足以证明复用了连接。v1 保持原有流和消息格式。
+- [x] 在修改前运行 `bash protocol/test.sh`。从冻结版本构建 Swift 和 Rust v1 互通 fixture，保留到临时目录，供新旧端组合验证。记录操作系统版本、Swift 版本、Rust 版本及两种握手方向。
+- [ ] 扩展探针，输入端口同时接受 `mouse-keyboard/input/1` 与 `mouse-keyboard/input/2`。v1 沿用流 0。v2 通过协议标记识别输入流，随后由两端分别发起二进制流。每端发送一份 32 MiB 的确定性字节序列，校验字节长度及摘要。测试应能确认流使用同一条已认证 QUIC 连接。同一个端口号或地址不足以证明复用了连接。v1 保持原有流和消息格式。
 - [ ] 在 Swift 拨号到 Rust 与 Rust 拨号到 Swift 两种方向，分别测试双方打开数据流、接收方取消半途数据流、发送方取消以及关闭整条连接。持续发送带序号的输入帧和 250 ms 心跳。已取消流应被回收，输入流应继续收到心跳和按键释放。断开整条连接时所有流必须结束。
 - [ ] 用冻结 v1 fixture 验证 **新 Swift → 旧 Rust、旧 Rust → 新 Swift、新 Rust → 旧 Swift、旧 Swift → 新 Rust**。断言协商为 v1，验证 Hello、Welcome、输入注入和断线释放，且没有剪贴板控制消息。验证错误证书在 v1 和 v2 都被拒绝，新端不因身份错误发起版本回退。
 - [ ] 用 `bash protocol/test.sh` 重跑探针。在 macOS 12 与 Windows 目标设备上再跑两种连接方向。分别采集空载和 32 MiB 传输时的输入延迟，记录 RTT、P95、最长心跳间隔及是否丢失释放事件。在 RTT 不超过 5 ms 时按输入注入 P95 不超过 20 ms 的预算评估。

@@ -48,6 +48,7 @@ struct Welcome: Codable {
   let id: String
   let size: Size
   let gate: Gate
+  var inputV2: Bool? = nil
 }
 
 final class Session {
@@ -56,6 +57,7 @@ final class Session {
   let id: String
   let peer: String
   let size: Size
+  private let advertisesInputV2: Bool
   private(set) var remote: Size?
   private(set) var gate = Gate(open: false, epoch: 0)
   private(set) var connected = false
@@ -70,7 +72,7 @@ final class Session {
 
   init(
     _ connection: NWConnection, controller: Bool, id: String, peer: String, size: Size,
-    focused: Bool
+    focused: Bool, advertisesInputV2: Bool = false
   ) {
     stream = Stream(connection)
     self.controller = controller
@@ -78,6 +80,7 @@ final class Session {
     self.peer = peer
     self.size = size
     self.focused = focused
+    self.advertisesInputV2 = advertisesInputV2
     if !controller { gate.open = !focused }
   }
   func start() {
@@ -148,7 +151,9 @@ final class Session {
         guard try decoder.decode([String: String].self, from: bytes)["Hello"] == peer else {
           throw invalid
         }
-        stream.send(try frame(["Welcome": Welcome(id: id, size: size, gate: gate)]))
+        let welcome = Welcome(
+          id: id, size: size, gate: gate, inputV2: advertisesInputV2 ? true : nil)
+        stream.send(try frame(["Welcome": welcome]))
       }
       connected = true
       try changed?()

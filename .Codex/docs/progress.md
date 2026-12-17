@@ -10,6 +10,8 @@
 
 ## 已完成
 
+- 2026-12-17 M4 传输验证 checkpoint（[#3](https://github.com/channingkuo/mouse-keyboard/issues/3)）。本机验证 v2 同连接双向多流、独立取消及冻结 v1 混合版本。Swift v2 控制流按协议标记识别，正常关闭先结束控制流。最低 macOS 与 Windows 实机及真实输入延迟待验收。详见 [009 验证记录](../../docs/maintenance/009-M4剪贴板传输验证.md)。
+
 - 2026-12-17 v0.4.9 发版准备 checkpoint。同步 workspace 与锁文件版本，补齐版本说明。本机 Rust 格式、Clippy、31 项测试和发布构建通过，macOS Swift 发布构建和自检通过，Swift/Rust 双向及 Swift 双端协议回环通过。三平台安装包由发布工作流验证，实机跨设备联动仍待验收。
 
 - 2026-12-16 发布审批配置。GitHub 规则集要求 `release` 的变更通过 PR，开启一项审批和代码所有者审查。仓库所有者是唯一代码所有者，其绕过权限仅限 PR 内合并，独立维护时可以合并自己提出的发版 PR。

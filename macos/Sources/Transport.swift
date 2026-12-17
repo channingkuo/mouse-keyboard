@@ -13,8 +13,10 @@ enum Service: String {
   case pairing = "mouse-keyboard/pair/1"
   case input = "mouse-keyboard/input/1"
 
-  func parameters(_ local: sec_identity_t, pin: [UInt8]? = nil) -> NWParameters {
-    let options = NWProtocolQUIC.Options(alpn: [rawValue])
+  func parameters(
+    _ local: sec_identity_t, pin: [UInt8]? = nil, protocols: [String]? = nil
+  ) -> NWParameters {
+    let options = NWProtocolQUIC.Options(alpn: protocols ?? [rawValue])
     options.initialMaxStreamsBidirectional = 1
     options.initialMaxStreamsUnidirectional = 0
     options.idleTimeout = self == .pairing ? 60000 : 5000

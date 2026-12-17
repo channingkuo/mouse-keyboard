@@ -48,6 +48,15 @@ pub(crate) fn listen(
     addr: SocketAddrV4,
     controller_pin: [u8; 32],
 ) -> Result<Endpoint> {
+    listen_with_protocols(identity, addr, controller_pin, &[ALPN])
+}
+
+pub(crate) fn listen_with_protocols(
+    identity: &Identity,
+    addr: SocketAddrV4,
+    controller_pin: [u8; 32],
+    protocols: &[&[u8]],
+) -> Result<Endpoint> {
     let provider = Arc::new(default_provider());
     let verifier = PinnedPeer {
         fingerprint: controller_pin,
@@ -57,7 +66,7 @@ pub(crate) fn listen(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(vec![identity.cert()], identity.key())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     tls.send_tls13_tickets = 0;
     tls.session_storage = Arc::new(NoServerSessionStorage {});
 
@@ -96,6 +105,16 @@ pub(crate) async fn dial(
     address: SocketAddrV4,
     receiver_pin: [u8; 32],
 ) -> Result<Channel> {
+    dial_with_protocols(identity, bind, address, receiver_pin, &[ALPN]).await
+}
+
+pub(crate) async fn dial_with_protocols(
+    identity: &Identity,
+    bind: SocketAddrV4,
+    address: SocketAddrV4,
+    receiver_pin: [u8; 32],
+    protocols: &[&[u8]],
+) -> Result<Channel> {
     if !local_ip(*address.ip()) {
         return Err("输入共享仅允许连接局域网 IPv4 地址。".into());
     }
@@ -109,7 +128,7 @@ pub(crate) async fn dial(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(vec![identity.cert()], identity.key())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     tls.resumption = rustls::client::Resumption::disabled();
 
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
@@ -129,6 +148,17 @@ pub(crate) async fn dial(
     })
     .await
     .map_err(|_| "建立输入连接超时。")?
+}
+
+#[cfg(test)]
+impl Channel {
+    pub(crate) fn negotiated_protocol(&self) -> Option<Vec<u8>> {
+        self._connection
+            .handshake_data()?
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .ok()?
+            .protocol
+    }
 }
 
 fn lan_address(addr: SocketAddr) -> bool {
@@ -288,6 +318,7 @@ mod tests {
                 let mut client = dial(&controller, LOCAL, address, receiver_pin)
                     .await
                     .unwrap();
+                assert_eq!(client.negotiated_protocol().as_deref(), Some(super::ALPN));
                 let full_frame = "x".repeat(1022);
                 assert!(write(&mut client.send, &"x".repeat(1023)).await.is_err());
                 write(&mut client.send, &full_frame).await.unwrap();
@@ -368,3 +399,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../protocol/multistream.rs"]
+mod multistream;
