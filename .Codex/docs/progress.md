@@ -1,14 +1,16 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-18（准备发版 v0.5.0）。
+最后更新：2026-12-18（准备发版 v0.5.1）。
 
 ## 当前状态
 
-当前工作区版本为 0.5.0。macOS 使用独立的 SwiftPM 应用和 AppKit 菜单栏，Windows 使用 Rust 和 Win32 托盘。两端兼容 protocol/ 中的 v1 键鼠协议，并通过已认证的能力声明启用 v2 剪贴板。旧版 egui 和过渡桥接记录保留作历史参考。
+当前工作区版本为 0.5.1。macOS 使用独立的 SwiftPM 应用和 AppKit 菜单栏，Windows 使用 Rust 和 Win32 托盘。两端兼容 protocol/ 中的 v1 键鼠协议，并通过已认证的能力声明启用 v2 剪贴板。旧版 egui 和过渡桥接记录保留作历史参考。
 
 0.3.0 原生菜单栏改造的验证结果见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。后续版本的验证结果见下方各阶段记录。
 
 ## 已完成
+
+- 2026-12-18 v0.5.1 发版准备 checkpoint。v0.5.0 的发布 PR 合并后在版本检查失败：合并提交版本未高于 `release` 上一提交。将 workspace 与锁文件版本升至 0.5.1，迁移版本说明并补记 Rust 1.100 Clippy 修复。本机 Rust 格式、Clippy 与 39 项测试通过，Windows 打包由发布工作流验证。
 
 - 2026-12-18 v0.5.0 发版准备 checkpoint。同步 workspace 与锁文件版本，补齐版本说明。本机 Rust 四项检查（39 项测试）、macOS Swift 发布构建和自检、Swift/Rust 协议及 v1 兼容、多流与剪贴板回环通过。三平台安装包由发布工作流验证，实机跨设备剪贴板与输入时延仍待验收。
 
