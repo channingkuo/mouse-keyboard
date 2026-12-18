@@ -19,6 +19,7 @@ struct Snapshot {
   var name = "", role = "Unselected", language = "Chinese", status = "off"
   var detail: Detail?
   var clipboardEnabled = false
+  var clipboardFilesStatus: ClipboardFilesStatus = .off
   var clipboardStatus = ClipboardStatus.off
   var addresses = [String]()
   var peers = [Peer](), candidates = [Peer]()
@@ -145,10 +146,16 @@ struct Entry {
       try ClipboardInterop.start(Array(args.dropFirst(2)))
       dispatchMain()
     }
+    if args.dropFirst().first == "--clipboard-file-interop" {
+      try ClipboardFileInterop.start(Array(args.dropFirst(2)))
+      CFRunLoopRun()
+      return
+    }
     if args.contains("--self-test") {
       try selfTest()
       try checkPortSettings()
       try checkClipboard()
+      try checkClipboardFiles()
       print("Native Swift checks OK")
       return
     }

@@ -44,11 +44,11 @@ final class ClipboardInterop {
         peer: fixture.peerID, size: Size(width: 1920, height: 1080), focused: false)
       fixture.session = session
       session.failed = { [weak fixture] error in fixture?.finish(error) }
-      session.upgradesInput = { [weak fixture, weak session] in
+      session.upgradesInput = { [weak fixture, weak session] service in
         guard let fixture, let session else { return }
         fixture.session = nil
         session.stop()
-        let parameters = Service.inputV2.parameters(local, pin: pin)
+        let parameters = service.parameters(local, pin: pin)
         parameters.requiredInterfaceType = .loopback
         fixture.begin(NWConnectionGroup(with: NWMultiplexGroup(to: endpoint), using: parameters))
       }
@@ -190,4 +190,57 @@ func checkClipboard() throws {
   precondition(ClipboardPayload(text: Data("测试".utf8)).valid)
   precondition(!ClipboardPayload(text: Data([0xff])).valid)
   precondition(!ClipboardPayload(png: Data([137, 80, 78, 71, 13, 10, 26, 10])).valid)
+
+  // Finder stamps a copied file with its basename as plain text plus file URL types.
+  let board = NSPasteboard.withUniqueName()
+  defer { board.releaseGlobally() }
+  let fileItem = NSPasteboardItem()
+  fileItem.setString("photo.png", forType: .string)
+  fileItem.setString("file:///tmp/photo.png", forType: .fileURL)
+  board.clearContents()
+  precondition(board.writeObjects([fileItem]))
+  precondition(ClipboardSync.isFileCopy(board.types))
+  precondition(ClipboardSync.isFileCopy([.string, NSPasteboard.PasteboardType("NSFilenamesPboardType")]))
+  precondition(ClipboardSync.isFileCopy([NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url")]))
+  precondition(!ClipboardSync.isFileCopy([.string, .png]))
+  precondition(!ClipboardSync.isFileCopy([]))
+}
+
+func checkClipboardFiles() throws {
+  let revision = ClipboardFileRevision(generation: 1, fileGeneration: 2, version: 3)
+  precondition(ClipboardFileWire.stream(revision, 4) == Data([
+    0x46, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2,
+    0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4,
+  ]))
+  let encoded = try ClipboardFileWire.manifest([.init(name: "图", length: 7)])
+  precondition(encoded == Data([0, 0, 0, 1, 0, 3, 0xe5, 0x9b, 0xbe, 0, 0, 0, 0, 0, 0, 0, 7]))
+  let decoded = try ClipboardFileWire.decode(encoded)
+  precondition(decoded.count == 1 && decoded[0].name == "图" && decoded[0].length == 7)
+  precondition((try? ClipboardFileWire.decode(Data(encoded.dropLast()))) == nil)
+  for name in ["../photo", "NUL.jpg", "file:stream", "COM².txt", "end."] {
+    precondition((try? ClipboardFileWire.manifest([.init(name: name, length: 0)])) == nil)
+  }
+
+  let disk = FileManager.default
+  guard let canonical = realpath(disk.temporaryDirectory.path, nil) else {
+    throw Failure("Clipboard test directory unavailable")
+  }
+  defer { free(canonical) }
+  let folder = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
+    .appendingPathComponent("clipboard-file-check-\(UUID().uuidString)")
+  try disk.createDirectory(at: folder, withIntermediateDirectories: false)
+  defer { try? disk.removeItem(at: folder) }
+  let original = folder.appendingPathComponent("照片.png")
+  let link = folder.appendingPathComponent("link.png")
+  try Data([0, 1, 2, 3]).write(to: original)
+  try disk.createSymbolicLink(at: link, withDestinationURL: original)
+  precondition((try? ClipboardLocalFile(link)) == nil)
+  let source = try ClipboardLocalFile(original)
+  precondition(source.checkMetadata() == nil)
+  precondition(source.read(2, 2) == Data([0, 2, 3]))
+  precondition(source.read(4, 1) == Data([1]))
+  precondition(source.read(3, 2) == Data([2]))
+  try Data([4, 5, 6, 7]).write(to: original, options: .atomic)
+  precondition(source.checkMetadata() == 3)
+  precondition(source.read(0, 1) == Data([3]))
 }

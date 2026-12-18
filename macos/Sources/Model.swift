@@ -174,6 +174,7 @@ final class Model {
     next.role = profile.role
     next.language = profile.language ?? "Chinese"
     next.clipboardEnabled = profile.clipboardEnabled ?? false
+    if !next.clipboardEnabled { next.clipboardFilesStatus = .off }
     if !next.clipboardEnabled {
       next.clipboardStatus = .off
     } else if clipboard == nil {
@@ -444,7 +445,7 @@ final class Model {
     } else {
       let port = Ports(profile).input
       let params = Service.input.parameters(
-        local, pin: peer.fingerprint, protocols: [Service.inputV2.rawValue, Service.input.rawValue])
+        local, pin: peer.fingerprint, protocols: [Service.inputV3.rawValue, Service.inputV2.rawValue, Service.input.rawValue])
       let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
       inputListener = l
       l.stateUpdateHandler = { [weak self, weak l] status in
@@ -473,7 +474,7 @@ final class Model {
             return
           }
           if let current = self.session {
-            guard current.service == .input, service == .inputV2 else {
+            guard current.service == .input, service.multiplexed else {
               tunnel.stop()
               return
             }
@@ -497,14 +498,15 @@ final class Model {
     session?.stop()
     session = nil
     state.clipboardStatus = state.clipboardEnabled ? .unavailable : .off
+    state.clipboardFilesStatus = state.clipboardEnabled ? .waiting : .off
   }
 
-  private func upgrade(_ endpoint: NWEndpoint, peer: Peer) {
+  private func upgrade(_ endpoint: NWEndpoint, peer: Peer, service: Service) {
     guard let local, state.enabled else { return }
     endSession()
-    let params = Service.inputV2.parameters(local, pin: peer.fingerprint)
+    let params = service.parameters(local, pin: peer.fingerprint)
     let tunnel = InputTunnel(
-      NWConnectionGroup(with: NWMultiplexGroup(to: endpoint), using: params), dial: true)
+      NWConnectionGroup(with: NWMultiplexGroup(to: endpoint), using: params), dial: true, dialService: service)
     outgoingTunnel = tunnel
     tunnel.control = { [weak self, weak tunnel] c, service, prefix in
       guard let self, let tunnel, self.outgoingTunnel === tunnel else {
@@ -533,24 +535,35 @@ final class Model {
   ) {
     let s = Session(
       connection, controller: controller, id: deviceID, peer: peer.id, size: Desktop.size,
-      focused: focused, advertisesInputV2: !controller && service == .input,
+      focused: focused, advertisesInputV2: !controller && service == .input, supportsInputV3: true,
       service: service, adopted: prefix, tunnel: tunnel)
     session = s
     tunnel?.failed = { [weak s] error in s?.fail(error) }
     if let endpoint {
-      s.upgradesInput = { [weak self, weak s] in
+      s.upgradesInput = { [weak self, weak s] service in
         guard let self, let s, self.session === s else { return }
-        self.upgrade(endpoint, peer: peer)
+        self.upgrade(endpoint, peer: peer, service: service)
       }
     }
-    if service == .inputV2, let tunnel {
-      let sync = ClipboardSync(session: s, tunnel: tunnel, enabled: state.clipboardEnabled)
+    if service.multiplexed, let tunnel {
+      let sync = ClipboardSync(
+        session: s, tunnel: tunnel, enabled: state.clipboardEnabled)
+      sync.fileStatusChanged = { [weak self] status in
+        guard let self, self.state.clipboardFilesStatus != status else { return }
+        self.state.clipboardFilesStatus = status
+      }
       clipboard = sync
       sync.statusChanged = { [weak self] status in
         guard let self, self.state.clipboardStatus != status else { return }
         self.state.clipboardStatus = status
       }
       sync.issue = { [weak self] description in self?.problem = description }
+      sync.fileProgressChanged = { [weak self] fraction, cancel in
+        guard let self else { return }
+        DispatchQueue.main.async {
+          self.progress.update(fraction, cancel: cancel, snapshot: self.state, files: true)
+        }
+      }
       sync.progressChanged = { [weak self] fraction, cancel in
         guard let self else { return }
         DispatchQueue.main.async {
@@ -565,6 +578,7 @@ final class Model {
       self.state.detail = .peer(peer.name)
       if self.state.clipboardEnabled && s.service == .input {
         self.state.clipboardStatus = .unsupported
+        self.state.clipboardFilesStatus = .unsupported
       }
     }
     s.inject = { [weak self] event in try self?.desktop.apply(event) }

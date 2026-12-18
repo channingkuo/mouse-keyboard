@@ -15,7 +15,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    clipboard::{ClipboardPlatform, ClipboardStatus},
+    clipboard::{ClipboardFilesStatus, ClipboardPlatform, ClipboardStatus, PreferenceSender},
     discovery::{self, local_ip, Candidate, Device, Packet, Seen},
     input::{Alignment, Edge, InputPlatform, Layout, Screen},
     pairing::{self, Invitation, Target},
@@ -115,6 +115,7 @@ pub struct Snapshot {
     pub layout: Layout,
     pub sharing_enabled: bool,
     pub clipboard_enabled: bool,
+    pub clipboard_files_status: ClipboardFilesStatus,
     pub clipboard_status: ClipboardStatus,
     pub sharing_state: SharingState,
     pub screen: Option<Screen>,
@@ -223,7 +224,7 @@ impl Runtime {
                                         ip,
                                         focus_rx,
                                         clipboard,
-                                        clipboard_rx,
+                                        (clipboard_rx.clone(), clipboard_rx),
                                     )
                                 })
                                 .transpose()?;
@@ -331,7 +332,7 @@ struct Worker {
     token: u64,
     armed_until: Option<Instant>,
     sharing: Option<Sharing>,
-    clipboard_preference: watch::Sender<(bool, u64)>,
+    clipboard_preference: PreferenceSender,
     sharing_enabled: bool,
     active_target: Option<(Peer, SocketAddrV4)>,
     pairing: Pairing,
@@ -345,7 +346,7 @@ impl Worker {
         identity: Arc<Identity>,
         ports: (Ipv4Addr, u16, u16),
         sharing: Option<Sharing>,
-        clipboard_preference: watch::Sender<(bool, u64)>,
+        clipboard_preference: PreferenceSender,
     ) -> Result<Self> {
         let (ip, mut discovery_port, mut port) = ports;
         let udp = bind_discovery(ip, discovery_port);
@@ -461,6 +462,17 @@ impl Worker {
             layout: self.config.layout,
             sharing_enabled: self.sharing_enabled,
             clipboard_enabled: self.config.clipboard_enabled,
+            clipboard_files_status: if self.config.clipboard_enabled {
+                if !matches!(report.state, SharingState::Connected { .. })
+                    || report.clipboard_files == ClipboardFilesStatus::Off
+                {
+                    ClipboardFilesStatus::Waiting
+                } else {
+                    report.clipboard_files
+                }
+            } else {
+                ClipboardFilesStatus::Off
+            },
             clipboard_status: if self.config.clipboard_enabled {
                 report.clipboard
             } else {
@@ -1056,17 +1068,24 @@ mod tests {
         assert!(enabled.clipboard_enabled);
         assert_eq!(enabled.sharing_enabled, initial.sharing_enabled);
         assert_eq!(enabled.port, initial.port);
+        assert_eq!(
+            enabled.clipboard_files_status,
+            ClipboardFilesStatus::Waiting
+        );
         drop(runtime);
 
         let runtime = start(&dir);
-        assert!(wait(&runtime, |snapshot| snapshot.ready).clipboard_enabled);
+        let restored = wait(&runtime, |snapshot| snapshot.ready);
+        assert!(restored.clipboard_enabled);
         runtime
             .submit(Command::SetClipboardEnabled(false))
             .unwrap()
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
-        assert!(!runtime.snapshot().clipboard_enabled);
+        let disabled = runtime.snapshot();
+        assert!(!disabled.clipboard_enabled);
+        assert_eq!(disabled.clipboard_files_status, ClipboardFilesStatus::Off);
     }
 
     #[tokio::test]

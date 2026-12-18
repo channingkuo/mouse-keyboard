@@ -330,6 +330,10 @@ mod tests {
         assert!(!config.clipboard_enabled);
         let mut legacy = serde_json::to_value(&config).unwrap();
         legacy.as_object_mut().unwrap().remove("clipboard_enabled");
+        legacy.as_object_mut().unwrap().insert(
+            "clipboard_files_enabled".into(),
+            serde_json::Value::Bool(false),
+        );
         write(&dir.path().join("config.json"), &legacy).unwrap();
         let (mut config, _) = store.load("Studio".into()).unwrap();
         assert!(!config.clipboard_enabled);

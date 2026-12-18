@@ -6,7 +6,7 @@ use crate::{
     error_preview, permissions,
 };
 use mouse_keyboard_core::{
-    clipboard::ClipboardStatus,
+    clipboard::{ClipboardFilesStatus, ClipboardStatus},
     input::{Alignment, Edge},
     Command, Language, Pairing, Role, SharingState, Snapshot,
 };
@@ -291,6 +291,34 @@ fn populate(
                 tr("剪贴板 · 自动同步新复制", "Clipboard · syncing new copies")
             }
             ClipboardStatus::Failed => tr("剪贴板 · 同步失败", "Clipboard · sync failed"),
+        };
+        m.label(root, &status)?;
+    }
+    if s.clipboard_enabled
+        && s.clipboard_status == ClipboardStatus::Active
+        && s.clipboard_files_status != ClipboardFilesStatus::Ready
+    {
+        let status = match s.clipboard_files_status {
+            ClipboardFilesStatus::Off | ClipboardFilesStatus::Waiting => tr(
+                "剪贴板文件 · 等待对端",
+                "Clipboard files · waiting for peer",
+            ),
+            ClipboardFilesStatus::Unsupported => tr(
+                "剪贴板文件 · 对端版本不支持",
+                "Clipboard files · peer unsupported",
+            ),
+            ClipboardFilesStatus::Ready => tr("剪贴板文件 · 可共享", "Clipboard files · ready"),
+            ClipboardFilesStatus::Paste => {
+                tr("剪贴板文件 · 可以粘贴", "Clipboard files · ready to paste")
+            }
+            ClipboardFilesStatus::Reading => tr(
+                "剪贴板文件 · 对端正在读取",
+                "Clipboard files · peer is reading",
+            ),
+            ClipboardFilesStatus::Failed => tr(
+                "剪贴板文件 · 读取或发布失败",
+                "Clipboard files · read or publish failed",
+            ),
         };
         m.label(root, &status)?;
     }

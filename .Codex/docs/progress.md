@@ -1,14 +1,24 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-18（准备发版 v0.5.1）。
+最后更新：2026-12-18（准备发版 v0.5.2）。
 
 ## 当前状态
 
-当前工作区版本为 0.5.1。macOS 使用独立的 SwiftPM 应用和 AppKit 菜单栏，Windows 使用 Rust 和 Win32 托盘。两端兼容 protocol/ 中的 v1 键鼠协议，并通过已认证的能力声明启用 v2 剪贴板。旧版 egui 和过渡桥接记录保留作历史参考。
+当前工作区版本为 0.5.2。macOS 使用独立的 SwiftPM 应用和 AppKit 菜单栏，Windows 使用 Rust 和 Win32 托盘。两端兼容 protocol/ 中的 v1 键鼠协议，并通过已认证的能力声明启用 v2 剪贴板。旧版 egui 和过渡桥接记录保留作历史参考。
 
 0.3.0 原生菜单栏改造的验证结果见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。后续版本的验证结果见下方各阶段记录。
 
 ## 已完成
+
+- 2026-12-18 v0.5.2 发版准备 checkpoint。将 workspace 与锁文件版本升至 0.5.2，补充按需文件剪贴板、统一共享开关及图片文件复制修复的版本说明。发布 PR 合并后由发布工作流验证三平台打包并发布，随后关闭 #3 与 #12。
+
+- 2026-12-18 双端合并剪贴板菜单开关。沿用原「共享剪贴板」偏好，双方支持 v3 时由同一开关启用文件复制。保留线上独立文件授权字段，以兼容双开关版本。Rust 四项检查、Windows x64 交叉 Clippy、macOS 发布构建与自检及 v2/v3 剪贴板回环通过。
+
+- 2026-12-18 M4 文件复制正式接入 checkpoint（[#3](https://github.com/channingkuo/mouse-keyboard/issues/3)）。双端默认关闭的「共享剪贴板文件」已接入菜单和配置。使用认证 v3 会话、独立文件代次和有界读取流。Offer/Assign 只增加文件类型和数量，Finder 可据此创建延迟项，文件名与长度留在按需 Describe 中。macOS 用目录句柄核对占位、暂存和禁止覆盖提交；Windows 由独立 OLE STA 发布虚拟文件，文件资源管理器管理目的地。
+- Rust 四项检查和 41 项本机测试、Windows x64 交叉 Clippy、macOS 发布构建和自检，以及 v1/v2 回归和 [v3 正式 Swift/Rust 双向回环](../../protocol/test_clipboard_files.sh)通过。v3 以隔离剪贴板和真实 FSEvents 模拟 Finder 创建事件，验证多选、空文件、重复粘贴和双向正文。待补实际 Finder 与 Windows 资源管理器、macOS 12、双机输入时延及文件来源属性验证。
+
+- 2026-12-18 M4 文件复制原型 checkpoint（[#3](https://github.com/channingkuo/mouse-keyboard/issues/3)）。按[文件复制设计](../../docs/superpowers/specs/2026-12-18-m4-file-copy-design.md)先验证双端原生粘贴。复制时发布文件条目，目标确认粘贴或读取流正文时才取内容。独立原型便于先核实 Finder 占位事件和资源管理器的流生命周期，再接入正式 v3 会话。[原型与复测步骤](../../scripts/clipboard-file-probe/README.md)。
+- Finder 原型在当前 macOS 通过隔离剪贴板自检，覆盖延迟生成、占位不齐超时及重复批次。Windows 原型通过 x64 交叉编译。Rust 四项检查、39 项本机测试、macOS 发布构建和自检、既有 v1/v2 互通回环均通过。待验证真实 Finder 和 Windows 资源管理器的标准粘贴，特别是多文件、取消及流释放。
 
 - 2026-12-18 v0.5.1 发版准备 checkpoint。v0.5.0 的发布 PR 合并后在版本检查失败：合并提交版本未高于 `release` 上一提交。将 workspace 与锁文件版本升至 0.5.1，迁移版本说明并补记 Rust 1.100 Clippy 修复。本机 Rust 格式、Clippy 与 39 项测试通过，Windows 打包由发布工作流验证。
 

@@ -181,14 +181,19 @@ fn rejects_invalid_image_dimensions_and_stale_revisions() {
 }
 
 async fn connect() -> (wire::Channel, wire::Channel) {
+    connect_protocol(wire::INPUT_V2).await
+}
+
+async fn connect_protocol(protocol: &[u8]) -> (wire::Channel, wire::Channel) {
     let a = Identity::generate().unwrap();
     let b = Identity::generate().unwrap();
     let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     let listener =
-        wire::listen_with_protocols(&b, bind, fingerprint(&a.cert()), &[wire::INPUT_V2]).unwrap();
+        wire::listen_with_protocols(&b, bind, fingerprint(&a.cert()), &[protocol]).unwrap();
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+    let protocols = [protocol];
     let (a_channel, b_channel) = tokio::join!(
-        wire::dial_with_protocols(&a, bind, addr, fingerprint(&b.cert()), &[wire::INPUT_V2]),
+        wire::dial_with_protocols(&a, bind, addr, fingerprint(&b.cert()), &protocols),
         wire::accept(&listener),
     );
     let a_channel = a_channel.unwrap();
@@ -222,6 +227,8 @@ async fn ignores_truncated_oversized_and_superseded_payloads() {
         sequence: version,
         version,
         controller: true,
+        kind: None,
+        file_count: None,
     };
     let revision = |version| Revision {
         generation,
@@ -308,6 +315,8 @@ async fn progress_can_cancel_an_inflight_image_without_writing() {
             sequence: 1,
             version: revision.version,
             controller: true,
+            kind: None,
+            file_count: None,
         },
     ] {
         link.incoming.send(message).await.unwrap();
@@ -330,4 +339,204 @@ async fn progress_can_cancel_an_inflight_image_without_writing() {
     until(|| !board.2.load(Ordering::Acquire)).await;
     assert_eq!(board.text(), "unchanged");
     assert_eq!(board.version().unwrap(), 1);
+}
+
+pub(crate) struct TestSelection {
+    pub files: Vec<FileDescription>,
+    pub reads: Arc<AtomicU64>,
+    pub changed: AtomicBool,
+}
+
+impl FileSelection for TestSelection {
+    fn descriptions(&self) -> &[FileDescription] {
+        &self.files
+    }
+
+    fn read(&self, index: usize, offset: u64, length: usize) -> std::result::Result<Vec<u8>, u8> {
+        if self.changed.load(Ordering::Acquire) {
+            return Err(3);
+        }
+        self.reads.fetch_add(length as u64, Ordering::Relaxed);
+        Ok((offset..offset + length as u64)
+            .map(|offset| (offset as usize + index) as u8)
+            .collect())
+    }
+}
+
+#[derive(Default)]
+struct TestFileBoardState {
+    sequence: u64,
+    selected: Option<Arc<TestSelection>>,
+    remote: Option<Arc<RemoteFiles>>,
+}
+
+#[derive(Default)]
+pub(crate) struct TestFileBoard {
+    state: Mutex<TestFileBoardState>,
+}
+
+impl TestFileBoard {
+    pub(crate) fn copy(&self, selection: Arc<TestSelection>) {
+        let mut state = self.state.lock().unwrap();
+        state.sequence += 1;
+        state.selected = Some(selection);
+        state.remote = None;
+    }
+
+    pub(crate) fn remote(&self) -> Option<Arc<RemoteFiles>> {
+        self.state.lock().unwrap().remote.clone()
+    }
+}
+
+impl ClipboardPlatform for TestFileBoard {
+    fn version(&self) -> Result<u64> {
+        Ok(self.state.lock().unwrap().sequence)
+    }
+
+    fn supports_files(&self) -> bool {
+        true
+    }
+
+    fn supports(&self, _: u64) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn read_files(&self, expected: u64) -> Result<Option<Arc<dyn FileSelection>>> {
+        let state = self.state.lock().unwrap();
+        if state.sequence != expected {
+            return Ok(None);
+        }
+        Ok(state
+            .selected
+            .clone()
+            .map(|selection| selection as Arc<dyn FileSelection>))
+    }
+
+    fn write_files(&self, expected: u64, remote: Arc<RemoteFiles>) -> Result<Option<u64>> {
+        let mut state = self.state.lock().unwrap();
+        if state.sequence != expected || !remote.authorized() {
+            return Ok(None);
+        }
+        state.sequence += 1;
+        state.selected = None;
+        state.remote = Some(remote);
+        Ok(Some(state.sequence))
+    }
+
+    fn read(&self, _: u64) -> Result<Option<ClipboardItem>> {
+        Ok(None)
+    }
+
+    fn write(&self, _: u64, _: ClipboardItem) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn v3_file_generations_order_and_revoke_lazy_batches_in_both_directions() {
+    let (a_channel, b_channel) = connect_protocol(wire::INPUT_V3).await;
+    assert!(a_channel.v3 && b_channel.v3);
+    let a = Arc::new(TestFileBoard::default());
+    let b = Arc::new(TestFileBoard::default());
+    let (_ordinary, ordinary) = watch::channel((true, 0));
+    let (a_files, a_preference) = watch::channel((true, 0));
+    let (b_files, b_preference) = watch::channel((false, 0));
+    let mut a_service = Service::new(a.clone(), ordinary.clone(), Arc::new(|_| {}));
+    let mut b_service = Service::new(b.clone(), ordinary, Arc::new(|_| {}));
+    a_service.files_enabled = Some(a_preference);
+    b_service.files_enabled = Some(b_preference);
+    let mut a_link = a_service.start_protocol(true, a_channel.connection.clone(), true);
+    let mut b_link = b_service.start_protocol(false, b_channel.connection.clone(), true);
+    let (ready, ready_rx) = watch::channel(0);
+    let bridge = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                message = a_link.outgoing.recv() => {
+                    let Some(message) = message else { break; };
+                    b_link.incoming.send(message).await.unwrap();
+                    if let Message::FileReady(generation) = message { ready.send_replace(generation); }
+                }
+                message = b_link.outgoing.recv() => {
+                    let Some(message) = message else { break; };
+                    a_link.incoming.send(message).await.unwrap();
+                }
+            }
+        }
+    });
+    let reads = Arc::new(AtomicU64::new(0));
+    let selection = Arc::new(TestSelection {
+        files: vec![
+            FileDescription {
+                name: "图.bin".into(),
+                length: 300_000,
+            },
+            FileDescription {
+                name: "空.txt".into(),
+                length: 0,
+            },
+        ],
+        reads: reads.clone(),
+        changed: AtomicBool::new(false),
+    });
+
+    a.copy(selection.clone());
+    sleep(POLL * 3).await;
+    assert!(b.remote().is_none());
+    b_files.send_replace((true, 1));
+    until(|| *ready_rx.borrow() == 1).await;
+    assert!(b.remote().is_none());
+    for (source, target) in [(&a, &b), (&b, &a)] {
+        source.copy(selection.clone());
+        until(|| target.remote().is_some_and(|remote| remote.authorized())).await;
+        let remote = target.remote().unwrap();
+        let sent = reads.load(Ordering::Relaxed);
+        let verify = remote.clone();
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(verify.describe().unwrap()[1].length, 0);
+            // Stat and opening multiple streams do not read a byte of either file.
+            let first = verify.open(0).unwrap();
+            let second = verify.open(1).unwrap();
+            assert_eq!(first.description().length, 300_000);
+            assert_eq!(second.description().name, "空.txt");
+        })
+        .await
+        .unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), sent);
+        for offset in [128, 257] {
+            let verify = remote.clone();
+            tokio::task::spawn_blocking(move || {
+                let stream = verify.open(0).unwrap();
+                let mut content = [0; 16];
+                stream.read(offset, &mut content).unwrap();
+                assert_eq!(content[0], offset as u8);
+                assert_eq!(content[15], (offset + 15) as u8);
+                assert!(stream.read(300_000, &mut content).is_err());
+            })
+            .await
+            .unwrap();
+            sleep(POLL * 3).await;
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), sent + 32);
+    }
+
+    let stale = a.remote().unwrap();
+    a_files.send_replace((false, 1));
+    until(|| !stale.authorized()).await;
+    assert!(stale.describe().is_err());
+    a_files.send_replace((true, 2));
+    until(|| *ready_rx.borrow() == 2).await;
+    assert!(!stale.authorized());
+    b.copy(selection.clone());
+    until(|| a.remote().is_some_and(|remote| remote.authorized())).await;
+    let last = a.remote().unwrap();
+    let remote = last.clone();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(remote.describe().unwrap()[1].length, 0);
+        selection.changed.store(true, Ordering::Release);
+        assert!(remote.refresh_descriptions().is_err());
+    })
+    .await
+    .unwrap();
+    bridge.abort();
+    until(|| !last.authorized()).await;
 }
