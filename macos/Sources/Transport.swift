@@ -13,12 +13,15 @@ enum Service: String {
   case pairing = "mouse-keyboard/pair/1"
   case input = "mouse-keyboard/input/1"
   case inputV2 = "mouse-keyboard/input/2"
+  case inputV3 = "mouse-keyboard/input/3"
+
+  var multiplexed: Bool { self == .inputV2 || self == .inputV3 }
 
   func parameters(
     _ local: sec_identity_t, pin: [UInt8]? = nil, protocols: [String]? = nil
   ) -> NWParameters {
     let options = NWProtocolQUIC.Options(alpn: protocols ?? [rawValue])
-    let multiplexed = self == .inputV2 || protocols?.contains(Service.inputV2.rawValue) == true
+    let multiplexed = self.multiplexed || protocols?.contains { Service(rawValue: $0)?.multiplexed == true } == true
     options.initialMaxStreamsBidirectional = multiplexed ? 4 : 1
     options.initialMaxStreamsUnidirectional = multiplexed ? 4 : 0
     if multiplexed {
@@ -212,14 +215,17 @@ final class InputTunnel {
   let dial: Bool
   var control: ((NWConnection, Service, Data?) -> Void)?
   var dataStream: ((NWConnection) -> Void)?
+  var fileStream: ((NWConnection) -> Void)?
+  private let dialService: Service
   var failed: ((Error) -> Void)?
   private var controlSeen = false
   private var pending: [ObjectIdentifier: NWConnection] = [:]
   private var closed = false
 
-  init(_ group: NWConnectionGroup, dial: Bool) {
+  init(_ group: NWConnectionGroup, dial: Bool, dialService: Service = .inputV2) {
     self.group = group
     self.dial = dial
+    self.dialService = dialService
   }
 
   func start() {
@@ -252,16 +258,20 @@ final class InputTunnel {
         }
         if !self.dial && !self.controlSeen
           && ((service == .input && meta.streamIdentifier == 0)
-            || (service == .inputV2 && first == 0x49))
+            || (service.multiplexed && first == 0x49))
         {
           self.controlSeen = true
           self.control?(connection, service, service == .input ? bytes : Data())
-        } else if service == .inputV2 && self.controlSeen && first == 0x44,
+        } else if service.multiplexed && self.controlSeen && first == 0x44,
           let dataStream = self.dataStream
         {
           dataStream(connection)
+        } else if service == .inputV3 && self.controlSeen && first == 0x46,
+          let fileStream = self.fileStream
+        {
+          fileStream(connection)
         } else {
-          self.retire(connection, credit: service == .inputV2)
+          self.retire(connection, credit: service.multiplexed)
         }
       }
     }
@@ -275,7 +285,7 @@ final class InputTunnel {
             return
           }
           self.controlSeen = true
-          self.control?(stream, .inputV2, nil)
+          self.control?(stream, self.dialService, nil)
         }
       case .failed(let error): self.failed?(error)
       case .cancelled: self.failed?(Failure("Input tunnel closed"))

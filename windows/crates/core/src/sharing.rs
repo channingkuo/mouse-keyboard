@@ -14,7 +14,9 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    clipboard::{self, ClipboardPlatform, ClipboardStatus},
+    clipboard::{
+        self, ClipboardFilesStatus, ClipboardPlatform, ClipboardStatus, PreferenceReceiver,
+    },
     input::{Alignment, Disposition, Edge, Injection, InputPlatform, Screen, Size},
     route::{Event, Receiver, Router},
     share_transport as wire,
@@ -65,6 +67,7 @@ pub(crate) struct Report {
     pub screen: Option<Screen>,
     pub port: Option<u16>,
     pub clipboard: ClipboardStatus,
+    pub clipboard_files: ClipboardFilesStatus,
     generation: u64,
 }
 
@@ -84,7 +87,7 @@ impl Sharing {
         ip: Ipv4Addr,
         focus: watch::Receiver<Focus>,
         clipboard: Option<Arc<dyn ClipboardPlatform>>,
-        clipboard_enabled: watch::Receiver<(bool, u64)>,
+        (clipboard_enabled, clipboard_files_enabled): (PreferenceReceiver, PreferenceReceiver),
     ) -> std::io::Result<Self> {
         let (desired, incoming) = watch::channel((0, Desired::default()));
         let report = Arc::new(Mutex::new(Report::default()));
@@ -97,17 +100,30 @@ impl Sharing {
         let clipboard = clipboard.map(|platform| {
             let report = report.clone();
             let changed = changed.clone();
-            clipboard::Service::new(
+            let mut service = clipboard::Service::new(
                 platform,
                 clipboard_enabled,
-                Arc::new(move |status| {
-                    let mut report = report.lock().unwrap();
-                    if report.clipboard != status {
-                        report.clipboard = status;
-                        changed.notify_one();
+                Arc::new({
+                    let report = report.clone();
+                    let changed = changed.clone();
+                    move |status| {
+                        let mut report = report.lock().unwrap();
+                        if report.clipboard != status {
+                            report.clipboard = status;
+                            changed.notify_one();
+                        }
                     }
                 }),
-            )
+            );
+            service.files_enabled = Some(clipboard_files_enabled);
+            service.report_files = Some(Arc::new(move |status| {
+                let mut report = report.lock().unwrap();
+                if report.clipboard_files != status {
+                    report.clipboard_files = status;
+                    changed.notify_one();
+                }
+            }));
+            service
         });
         let worker = thread::Builder::new()
             .name("mouse-keyboard-input".into())
@@ -231,6 +247,7 @@ async fn run(
                 } else {
                     ClipboardStatus::Off
                 },
+                clipboard_files: ClipboardFilesStatus::Off,
                 generation,
             }
         });
@@ -260,9 +277,12 @@ async fn run(
                         let bound = SocketAddrV4::new(ip, 0);
                         let mut channel =
                             wire::dial(&identity, bound, remote, peer.fingerprint).await?;
+                        let file_capable = clipboard
+                            .as_ref()
+                            .is_some_and(|service| service.platform.supports_files());
                         let (mut size, mut gate, upgrade) =
-                            hello(&mut channel, identity.id, peer.id).await?;
-                        if upgrade && clipboard.is_some() {
+                            hello(&mut channel, identity.id, peer.id, file_capable).await?;
+                        if let Some(protocol) = upgrade.filter(|_| clipboard.is_some()) {
                             channel.connection.close(0_u8.into(), b"");
                             drop(channel);
                             channel = wire::dial_with_protocols(
@@ -270,10 +290,11 @@ async fn run(
                                 bound,
                                 remote,
                                 peer.fingerprint,
-                                &[wire::INPUT_V2],
+                                &[protocol],
                             )
                             .await?;
-                            (size, gate, _) = hello(&mut channel, identity.id, peer.id).await?;
+                            (size, gate, _) =
+                                hello(&mut channel, identity.id, peer.id, file_capable).await?;
                         }
                         control(
                             channel,
@@ -373,6 +394,8 @@ enum ToController {
         gate: Gate,
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "inputV2")]
         input_v2: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "inputV3")]
+        input_v3: Option<bool>,
     },
     Gate(Gate),
     Pulse,
@@ -435,7 +458,12 @@ struct Controller<'a> {
     clipboard: Option<&'a clipboard::Service>,
 }
 
-async fn hello(channel: &mut wire::Channel, id: Uuid, peer: Uuid) -> Result<(Size, Gate, bool)> {
+async fn hello(
+    channel: &mut wire::Channel,
+    id: Uuid,
+    peer: Uuid,
+    files: bool,
+) -> Result<(Size, Gate, Option<&'static [u8]>)> {
     wire::write(&mut channel.send, &ToReceiver::Hello(id)).await?;
     let frame = timeout(HELLO, wire::read::<ToController>(&mut channel.recv)).await??;
     let ToController::Welcome {
@@ -443,6 +471,7 @@ async fn hello(channel: &mut wire::Channel, id: Uuid, peer: Uuid) -> Result<(Siz
         size,
         gate,
         input_v2,
+        input_v3,
     } = frame
     else {
         return Err("对端未接受输入会话。".into());
@@ -450,7 +479,16 @@ async fn hello(channel: &mut wire::Channel, id: Uuid, peer: Uuid) -> Result<(Siz
     if expected != peer || !size.usable() {
         return Err("接收端身份或主屏参数不匹配。".into());
     }
-    Ok((size, gate, !channel.v2 && input_v2 == Some(true)))
+    let upgrade = if channel.v2 {
+        None
+    } else if files && input_v3 == Some(true) && input_v2 == Some(true) {
+        Some(wire::INPUT_V3)
+    } else if input_v2 == Some(true) {
+        Some(wire::INPUT_V2)
+    } else {
+        None
+    };
+    Ok((size, gate, upgrade))
 }
 
 fn attach_clipboard(
@@ -460,7 +498,7 @@ fn attach_clipboard(
 ) -> Option<clipboard::Link> {
     let service = service?;
     if channel.v2 {
-        Some(service.start(controller, channel.connection.clone()))
+        Some(service.start_protocol(controller, channel.connection.clone(), channel.v3))
     } else {
         legacy_clipboard_status(service);
         None
@@ -468,11 +506,26 @@ fn attach_clipboard(
 }
 
 fn legacy_clipboard_status(service: &clipboard::Service) {
-    (service.report)(if service.enabled.borrow().0 {
+    let enabled = service.enabled.borrow().0;
+    (service.report)(if enabled {
         ClipboardStatus::Unsupported
     } else {
         ClipboardStatus::Off
     });
+    if let Some(report) = &service.report_files {
+        report(
+            if enabled
+                && service
+                    .files_enabled
+                    .as_ref()
+                    .is_some_and(|value| value.borrow().0)
+            {
+                ClipboardFilesStatus::Unsupported
+            } else {
+                ClipboardFilesStatus::Off
+            },
+        );
+    }
 }
 
 async fn control(
@@ -610,7 +663,14 @@ async fn serve(
     (reporter, clipboard): (&Reporter, Option<&clipboard::Service>),
 ) -> Result<()> {
     platform.check_injection()?;
-    let endpoint = if clipboard.is_some() {
+    let endpoint = if clipboard.is_some_and(|service| service.platform.supports_files()) {
+        wire::listen_with_protocols(
+            identity,
+            addr,
+            peer.fingerprint,
+            &[wire::INPUT_V3, wire::INPUT_V2, wire::INPUT_V1],
+        )?
+    } else if clipboard.is_some() {
         wire::listen_with_protocols(
             identity,
             addr,
@@ -690,6 +750,9 @@ async fn receive(
             size: screen.size,
             gate,
             input_v2: waiting_for_upgrade.then_some(true),
+            input_v3: (waiting_for_upgrade
+                && clipboard.is_some_and(|service| service.platform.supports_files()))
+            .then_some(true),
         },
     )
     .await?;
@@ -786,7 +849,7 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             focus_rx,
             None,
-            tokio::sync::watch::channel((false, 0)).1,
+            (watch::channel((false, 0)).1, watch::channel((false, 0)).1),
         )
         .unwrap();
         service.update(Desired {

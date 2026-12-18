@@ -214,6 +214,25 @@ final class SharingMenu {
     row(menu, clipboard, checked: s.clipboardEnabled, enabled: s.ready) {
       [model] in model.send("clipboard")
     }
+    row(
+      menu, t("共享剪贴板文件", "Share Clipboard Files"),
+      checked: s.clipboardFilesEnabled, enabled: s.ready && s.clipboardEnabled
+    ) { [model] in model.send("clipboardFiles") }
+    if s.clipboardEnabled && s.clipboardFilesEnabled {
+      switch s.clipboardFilesStatus {
+      case .off, .waiting:
+        label(menu, t("文件共享 · 等待对端启用", "Clipboard files · Waiting for peer"))
+      case .unsupported:
+        label(menu, t("文件共享 · 对端版本不支持", "Clipboard files · Peer unsupported"))
+      case .paste:
+        label(menu, t("剪贴板文件可粘贴", "Clipboard files ready to paste"))
+      case .reading:
+        label(menu, t("正在传输剪贴板文件", "Transferring clipboard files"))
+      case .failed:
+        label(menu, t("剪贴板文件传输失败", "Clipboard file transfer failed"))
+      case .ready: break
+      }
+    }
     if s.clipboardEnabled {
       switch s.clipboardStatus {
       case .off, .unavailable:

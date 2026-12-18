@@ -1,14 +1,21 @@
 //! Win32 clipboard formats and ownership for the ordinary desktop.
 
+mod ole_files;
+mod source;
+
 use crate::bitmap::{self, Bitmap};
 use mouse_keyboard_core::clipboard::{
-    valid_png_header, ClipboardItem, ClipboardPlatform, ClipboardProgress,
+    valid_png_header, ClipboardItem, ClipboardPlatform, ClipboardProgress, FileSelection,
+    RemoteFiles,
 };
 use std::{
     io,
     mem::size_of,
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     thread,
     time::Duration,
 };
@@ -37,6 +44,10 @@ pub struct NativeClipboard {
     owner: usize,
     png: u32,
     marker: u32,
+    file_contents: u32,
+    file_descriptors: u32,
+    drop_effect: u32,
+    file_clipboard: Option<ole_files::Publisher>,
     last_write: AtomicU64,
     progress: Box<dyn Fn(Option<ClipboardProgress>) -> bool + Send + Sync>,
 }
@@ -46,17 +57,33 @@ impl NativeClipboard {
         owner: usize,
         progress: impl Fn(Option<ClipboardProgress>) -> bool + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        let marker = register("MouseKeyboard.ClipboardOrigin.v1")?;
         Ok(Self {
             owner,
             png: register("PNG")?,
-            marker: register("MouseKeyboard.ClipboardOrigin.v1")?,
+            marker,
+            file_contents: register("FileContents")?,
+            file_descriptors: register("FileGroupDescriptorW")?,
+            drop_effect: register("Preferred DropEffect")?,
+            file_clipboard: ole_files::Publisher::start(marker).ok(),
             last_write: AtomicU64::new(u64::MAX),
             progress: Box::new(progress),
         })
     }
 
     fn ignores_remote_write(&self, expected: u64) -> bool {
-        self.last_write.load(Ordering::Acquire) == expected && available(self.marker)
+        (self.last_write.load(Ordering::Acquire) == expected
+            || self
+                .file_clipboard
+                .as_ref()
+                .is_some_and(ole_files::Publisher::owns_files))
+            && available(self.marker)
+    }
+
+    fn has_file_formats(&self) -> bool {
+        available(CF_HDROP.into())
+            || available(self.file_contents)
+            || available(self.file_descriptors)
     }
 
     fn open_for_write(&self) -> io::Result<Clipboard> {
@@ -89,10 +116,41 @@ impl ClipboardPlatform for NativeClipboard {
         Ok(sequence())
     }
 
+    fn supports_files(&self) -> bool {
+        self.file_clipboard.is_some()
+    }
+
+    fn owns_files(&self, expected: u64) -> bool {
+        self.file_clipboard
+            .as_ref()
+            .is_some_and(ole_files::Publisher::owns_files)
+            && available(self.marker)
+            && sequence() == expected
+    }
+
+    fn read_files(&self, expected: u64) -> Result<Option<Arc<dyn FileSelection>>> {
+        if self.ignores_remote_write(expected) || !available(CF_HDROP.into()) {
+            return Ok(None);
+        }
+        source::selection(self.owner, expected, self.drop_effect)
+    }
+
+    fn write_files(&self, expected: u64, remote: Arc<RemoteFiles>) -> Result<Option<u64>> {
+        let publisher = self
+            .file_clipboard
+            .as_ref()
+            .ok_or("OLE clipboard unavailable")?;
+        let version = publisher.publish(expected, remote)?;
+        if let Some(version) = version {
+            self.last_write.store(version, Ordering::Release);
+        }
+        Ok(version)
+    }
+
     fn supports(&self, expected: u64) -> Result<bool> {
         Ok(sequence() == expected
             && !self.ignores_remote_write(expected)
-            && !available(CF_HDROP.into())
+            && !self.has_file_formats()
             && [
                 CF_UNICODETEXT.into(),
                 self.png,
@@ -109,7 +167,7 @@ impl ClipboardPlatform for NativeClipboard {
             let _open = Clipboard::open(self.owner)?;
             if sequence() != expected
                 || self.ignores_remote_write(expected)
-                || available(CF_HDROP.into())
+                || self.has_file_formats()
             {
                 return Ok(None);
             }

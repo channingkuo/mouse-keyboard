@@ -1,6 +1,19 @@
 //! Clipboard authorization, ordering and transfer for an authenticated input session.
 
-use std::{sync::Arc, time::Duration};
+mod file_wire;
+mod files;
+
+pub use file_wire::{FileDescription, MAX_FILES, MAX_RANGE};
+pub use files::{FileSelection, RemoteFile, RemoteFiles};
+
+use file_wire::FileRevision;
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use quinn::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
@@ -11,6 +24,10 @@ use tokio::{
 };
 
 use crate::Result;
+
+pub(crate) type Preference = (bool, u64);
+pub(crate) type PreferenceSender = watch::Sender<Preference>;
+pub(crate) type PreferenceReceiver = watch::Receiver<Preference>;
 
 const TEXT_LIMIT: usize = 256 * 1024;
 const PNG_LIMIT: usize = 32 * 1024 * 1024;
@@ -70,8 +87,36 @@ pub enum ClipboardStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipboardFilesStatus {
+    #[default]
+    Off,
+    Waiting,
+    Unsupported,
+    Ready,
+    Paste,
+    Reading,
+    Failed,
+}
+
 pub trait ClipboardPlatform: Send + Sync {
     fn version(&self) -> Result<u64>;
+
+    fn supports_files(&self) -> bool {
+        false
+    }
+
+    fn owns_files(&self, _expected: u64) -> bool {
+        false
+    }
+
+    fn read_files(&self, _expected: u64) -> Result<Option<Arc<dyn FileSelection>>> {
+        Ok(None)
+    }
+
+    fn write_files(&self, _expected: u64, _remote: Arc<RemoteFiles>) -> Result<Option<u64>> {
+        Ok(None)
+    }
 
     fn supports(&self, expected: u64) -> Result<bool> {
         Ok(self.version()? == expected)
@@ -112,17 +157,46 @@ pub(crate) enum Message {
     State(bool),
     Begin(u64),
     Ready(u64),
+    FileState(bool),
+    FileBegin(u64),
+    FileReady(u64),
     Offer {
         generation: u64,
         sequence: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ItemKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "fileCount")]
+        file_count: Option<u32>,
     },
     Assign {
         generation: u64,
         sequence: u64,
         version: u64,
         controller: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ItemKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "fileCount")]
+        file_count: Option<u32>,
     },
     Cancel(Revision),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ItemKind {
+    File,
+}
+
+#[derive(Default)]
+struct FileState {
+    enabled: bool,
+    peer: bool,
+    failed: bool,
+    generation: u64,
+    latest: u64,
+    ready: bool,
+    assigned: Option<Revision>,
+    pending: Option<Arc<dyn FileSelection>>,
 }
 
 #[derive(Clone, Copy)]
@@ -166,21 +240,25 @@ impl State {
         self.observed = baseline;
     }
 
-    fn offer(&mut self, observed: u64) -> Message {
+    fn offer(&mut self, observed: u64, file_count: Option<u32>) -> Message {
         self.sequence += 1;
         self.pending = Some((self.sequence, observed));
         Message::Offer {
             generation: self.generation,
             sequence: self.sequence,
+            kind: file_count.map(|_| ItemKind::File),
+            file_count,
         }
     }
 
-    fn assign(&self, sequence: u64, controller: bool) -> Message {
+    fn assign(&self, sequence: u64, controller: bool, file_count: Option<u32>) -> Message {
         Message::Assign {
             generation: self.generation,
             sequence,
             version: self.version + 1,
             controller,
+            kind: file_count.map(|_| ItemKind::File),
+            file_count,
         }
     }
 
@@ -235,29 +313,43 @@ type Report = Arc<dyn Fn(ClipboardStatus) + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct Service {
     pub(crate) platform: Arc<dyn ClipboardPlatform>,
-    pub(crate) enabled: watch::Receiver<(bool, u64)>,
+    pub(crate) enabled: PreferenceReceiver,
     pub(crate) report: Report,
+    pub(crate) files_enabled: Option<PreferenceReceiver>,
+    pub(crate) report_files: Option<Arc<dyn Fn(ClipboardFilesStatus) + Send + Sync>>,
     io: Arc<Semaphore>,
 }
 
 impl Service {
     pub(crate) fn new(
         platform: Arc<dyn ClipboardPlatform>,
-        enabled: watch::Receiver<(bool, u64)>,
+        enabled: PreferenceReceiver,
         report: Report,
     ) -> Self {
         Self {
             platform,
             enabled,
             report,
+            files_enabled: None,
+            report_files: None,
             io: Arc::new(Semaphore::new(1)),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn start(&self, controller: bool, connection: Connection) -> Link {
+        self.start_protocol(controller, connection, false)
+    }
+
+    pub(crate) fn start_protocol(
+        &self,
+        controller: bool,
+        connection: Connection,
+        v3: bool,
+    ) -> Link {
         let (incoming, messages) = mpsc::channel(16);
         let (replies, outgoing) = mpsc::channel(16);
-        let worker = Worker::new(self.clone(), controller, connection, replies);
+        let worker = Worker::new(self.clone(), controller, connection, replies, v3);
         let expected = worker.expected.clone();
         let task = tokio::spawn(worker.run(messages));
         Link {
@@ -281,17 +373,24 @@ enum JobResult {
     Sent(Revision, Result<()>),
     Received(Revision, Result<ClipboardItem>, bool),
     Written(Revision, Result<Option<u64>>),
+    FilesCandidate(u64, Result<Option<Arc<dyn FileSelection>>>),
 }
 
 struct Jobs {
     send: Option<JoinHandle<()>>,
     receive: Option<JoinHandle<()>>,
     write: Option<JoinHandle<()>>,
+    files_probe: Option<JoinHandle<()>>,
 }
 
 impl Jobs {
     fn cancel(&mut self) {
-        for task in [&mut self.send, &mut self.receive, &mut self.write] {
+        for task in [
+            &mut self.send,
+            &mut self.receive,
+            &mut self.write,
+            &mut self.files_probe,
+        ] {
             if let Some(task) = task.take() {
                 task.abort();
             }
@@ -303,6 +402,11 @@ impl Drop for Jobs {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+enum ClassifiedStream {
+    Payload(Incoming),
+    Files(SendStream, RecvStream),
 }
 
 struct Worker {
@@ -318,7 +422,15 @@ struct Worker {
     result_rx: mpsc::Receiver<JobResult>,
     healthy: bool,
     queued: Option<Incoming>,
-    headers: tokio::task::JoinSet<Option<Incoming>>,
+    headers: tokio::task::JoinSet<Option<ClassifiedStream>>,
+    v3: bool,
+    file: FileState,
+    source: watch::Sender<files::Source>,
+    target: watch::Sender<Option<FileRevision>>,
+    file_server: Option<JoinHandle<()>>,
+    file_reading: Arc<AtomicBool>,
+    incoming_batch: Arc<AtomicU64>,
+    outgoing_batch: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -327,6 +439,7 @@ impl Worker {
         controller: bool,
         connection: Connection,
         replies: mpsc::Sender<Message>,
+        v3: bool,
     ) -> Self {
         let (results, result_rx) = mpsc::channel(8);
         Self {
@@ -340,12 +453,21 @@ impl Worker {
                 send: None,
                 receive: None,
                 write: None,
+                files_probe: None,
             },
             results,
             result_rx,
             healthy: true,
             queued: None,
             headers: tokio::task::JoinSet::new(),
+            v3,
+            file: FileState::default(),
+            source: watch::channel(None).0,
+            target: watch::channel(None).0,
+            file_server: None,
+            file_reading: Arc::new(AtomicBool::new(false)),
+            incoming_batch: Arc::new(AtomicU64::new(0)),
+            outgoing_batch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -359,6 +481,29 @@ impl Worker {
         } else {
             ClipboardStatus::Failed
         });
+        if let Some(report) = &self.service.report_files {
+            report(if !self.state.local || !self.file.enabled {
+                ClipboardFilesStatus::Off
+            } else if !self.v3 {
+                ClipboardFilesStatus::Unsupported
+            } else if !self.file.ready {
+                ClipboardFilesStatus::Waiting
+            } else if self.file.failed {
+                ClipboardFilesStatus::Failed
+            } else if self.source.borrow().is_some()
+                && self
+                    .file_server
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+                && self.file_reading.load(Ordering::Relaxed)
+            {
+                ClipboardFilesStatus::Reading
+            } else if self.target.borrow().is_some() {
+                ClipboardFilesStatus::Paste
+            } else {
+                ClipboardFilesStatus::Ready
+            });
+        }
     }
 
     fn reset(&mut self) {
@@ -367,6 +512,7 @@ impl Worker {
         self.queued = None;
         self.headers.abort_all();
         while self.result_rx.try_recv().is_ok() {}
+        self.clear_file_generation();
         self.state.clear();
         self.healthy = true;
     }
@@ -392,6 +538,74 @@ impl Worker {
             self.send(Message::Begin(generation))?;
         }
         Ok(())
+    }
+
+    fn revoke_file(&mut self) {
+        if self.source.borrow().is_some() {
+            self.source.send_replace(None);
+        }
+        if self.target.borrow().is_some() {
+            self.target.send_replace(None);
+        }
+        self.file.assigned = None;
+        self.file.failed = false;
+    }
+
+    fn cancel_file_write(&mut self) {
+        if self.target.borrow().is_some() {
+            if let Some(task) = self.jobs.write.take() {
+                task.abort();
+            }
+        }
+    }
+
+    fn clear_file_generation(&mut self) {
+        self.cancel_file_write();
+        self.revoke_file();
+        self.file.generation = 0;
+        self.file.ready = false;
+        if self.file.pending.take().is_some() {
+            self.state.pending = None;
+        }
+        if let Some(task) = self.jobs.files_probe.take() {
+            task.abort();
+        }
+    }
+
+    fn files_requested(&self) -> bool {
+        self.v3 && self.state.ready && self.file.enabled && self.file.peer
+    }
+
+    fn maybe_begin_files(&mut self) -> Result<()> {
+        if self.controller && self.files_requested() && self.file.generation == 0 {
+            self.file.latest += 1;
+            self.file.generation = self.file.latest;
+            self.state.observed = self.service.platform.version().ok();
+            self.send(Message::FileBegin(self.file.generation))?;
+        }
+        Ok(())
+    }
+
+    fn set_files_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.file.enabled = enabled;
+        if self.v3 {
+            if !enabled {
+                self.clear_file_generation();
+            }
+            self.send(Message::FileState(enabled))?;
+            self.maybe_begin_files()?;
+        }
+        Ok(())
+    }
+
+    fn accepts_kind(&self, kind: Option<ItemKind>, file_count: Option<u32>) -> bool {
+        match (kind, file_count) {
+            (None, None) => true,
+            (Some(ItemKind::File), Some(count)) => {
+                self.file.ready && (1..=MAX_FILES as u32).contains(&count)
+            }
+            _ => false,
+        }
     }
 
     fn process(&mut self, message: Message) -> Result<()> {
@@ -423,22 +637,57 @@ impl Worker {
                 if self.controller {
                     self.send(Message::Ready(generation))?;
                 }
+                self.maybe_begin_files()?;
+            }
+            Message::FileState(enabled) if self.v3 && self.file.peer != enabled => {
+                self.file.peer = enabled;
+                if !enabled {
+                    self.clear_file_generation();
+                }
+                self.maybe_begin_files()?;
+            }
+            Message::FileBegin(generation)
+                if !self.controller && self.files_requested() && generation > self.file.latest =>
+            {
+                self.clear_file_generation();
+                self.file.generation = generation;
+                self.file.latest = generation;
+                self.state.observed = self.service.platform.version().ok();
+                self.send(Message::FileReady(generation))?;
+            }
+            Message::FileReady(generation)
+                if self.files_requested()
+                    && generation != 0
+                    && generation == self.file.generation
+                    && !self.file.ready =>
+            {
+                self.file.ready = true;
+                if self.controller {
+                    self.send(Message::FileReady(generation))?;
+                }
             }
             Message::Offer {
                 generation,
                 sequence,
+                kind,
+                file_count,
             } if self.controller
                 && self.state.ready
                 && generation == self.state.generation
-                && sequence > self.state.peer_sequence =>
+                && sequence > self.state.peer_sequence
+                && self.accepts_kind(kind, file_count) =>
             {
                 self.state.peer_sequence = sequence;
-                let assignment = self.state.assign(sequence, false);
+                let assignment = self.state.assign(sequence, false, file_count);
                 self.send(assignment)?;
                 self.apply_assignment(assignment);
             }
             assignment @ Message::Assign { .. } if !self.controller => {
                 self.apply_assignment(assignment);
+            }
+            Message::Cancel(revision) if self.file.assigned == Some(revision) => {
+                self.cancel_file_write();
+                self.revoke_file();
             }
             Message::Cancel(revision)
                 if self
@@ -469,22 +718,55 @@ impl Worker {
             self.state.observed = Some(current);
             return Ok(());
         }
+        if self.target.borrow().is_some() && self.service.platform.owns_files(current) {
+            self.state.observed = Some(current);
+            return Ok(());
+        }
         let Ok(supports) = self.service.platform.supports(current) else {
             return Ok(());
         };
         self.state.observed = Some(current);
+        if let Some(revision) = self.file.assigned {
+            self.revoke_file();
+            self.send(Message::Cancel(revision))?;
+        }
+        if let Some(task) = self.jobs.files_probe.take() {
+            task.abort();
+        }
+        self.file.pending = None;
+        self.expected.send_replace(None);
+        self.state.pending = None;
         if !supports {
-            self.expected.send_replace(None);
-            self.state.pending = None;
+            if self.file.ready {
+                let service = self.service.clone();
+                let results = self.results.clone();
+                self.jobs.files_probe = Some(tokio::spawn(async move {
+                    let result = async {
+                        let permit = service.io.clone().acquire_owned().await?;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            service.platform.read_files(current)
+                        })
+                        .await?
+                    }
+                    .await;
+                    let _ = results
+                        .send(JobResult::FilesCandidate(current, result))
+                        .await;
+                }));
+            }
             return Ok(());
         }
-        self.expected.send_replace(None);
+        self.offer(current, None)
+    }
+
+    fn offer(&mut self, current: u64, count: Option<u32>) -> Result<()> {
         if let Some(task) = self.jobs.send.take() {
             task.abort();
         }
-        let offer = self.state.offer(current);
+        let offer = self.state.offer(current, count);
         if self.controller {
-            let assignment = self.state.assign(self.state.sequence, true);
+            let assignment = self.state.assign(self.state.sequence, true, count);
             self.send(assignment)?;
             self.apply_assignment(assignment);
         } else {
@@ -499,6 +781,8 @@ impl Worker {
             sequence,
             version,
             controller,
+            kind,
+            file_count,
         } = assignment
         else {
             return;
@@ -512,16 +796,22 @@ impl Worker {
             controller,
         };
         let local = award.controller == self.controller;
-        if !self.state.accept(award) {
+        if !self.accepts_kind(kind, file_count) || !self.state.accept(award) {
             return;
         }
+        self.revoke_file();
         self.healthy = true;
-        self.expected.send_replace(Some((award.revision, local)));
+        self.expected
+            .send_replace(file_count.is_none().then_some((award.revision, local)));
         if let Some(task) = self.jobs.send.take() {
             task.abort();
         }
         if let Some(task) = self.jobs.write.take() {
             task.abort();
+        }
+        if let Some(count) = file_count {
+            self.assign_files(award, local, count);
+            return;
         }
         // An incoming stream can arrive ahead of the control-frame assignment.
         if local {
@@ -532,6 +822,71 @@ impl Worker {
                 }
             }
         }
+    }
+
+    fn assign_files(&mut self, award: Award, local: bool, count: u32) {
+        let revision = FileRevision {
+            generation: award.revision.generation,
+            file_generation: self.file.generation,
+            version: award.revision.version,
+        };
+        self.file.assigned = Some(award.revision);
+        if local {
+            if let Some((sequence, expected)) = self.state.pending {
+                if sequence == award.sequence {
+                    self.state.pending = None;
+                    if let Some(selected) = self.file.pending.take() {
+                        if selected.descriptions().len() == count as usize
+                            && self.service.platform.version().ok() == Some(expected)
+                        {
+                            let platform = self.service.platform.clone();
+                            self.source.send_replace(Some(files::AuthorizedSource {
+                                revision,
+                                selected,
+                                current: Arc::new(move || {
+                                    platform.version().ok() == Some(expected)
+                                }),
+                            }));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if self.state.pending.is_some() || self.jobs.files_probe.is_some() {
+            return;
+        }
+        let Some(expected) = self.state.observed else {
+            return;
+        };
+        self.target.send_replace(Some(revision));
+        let remote = RemoteFiles::start(
+            self.connection.clone(),
+            revision,
+            self.target.subscribe(),
+            self.outgoing_batch.clone(),
+            count as usize,
+        );
+        let service = self.service.clone();
+        let results = self.results.clone();
+        self.jobs.write = Some(tokio::spawn(async move {
+            let result = async {
+                let permit = service.io.clone().acquire_owned().await?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if remote.authorized() {
+                        service.platform.write_files(expected, remote)
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await?
+            }
+            .await;
+            let _ = results
+                .send(JobResult::Written(award.revision, result))
+                .await;
+        }));
     }
 
     fn send_payload(&mut self, revision: Revision, version: u64) {
@@ -574,24 +929,37 @@ impl Worker {
             return;
         }
         self.headers.spawn(async move {
+            let marker = timeout(Duration::from_secs(2), recv.read_chunk(1, true))
+                .await
+                .ok()?
+                .ok()??
+                .bytes[0];
+            if marker == file_wire::MARKER {
+                return Some(ClassifiedStream::Files(send, recv));
+            }
+            if marker != DATA_STREAM {
+                let _ = recv.stop(STOP.into());
+                return None;
+            }
             let Ok(Ok((revision, text, png))) =
                 timeout(Duration::from_secs(2), read_header(&mut recv)).await
             else {
                 let _ = recv.stop(STOP.into());
                 return None;
             };
-            Some(Incoming {
+            Some(ClassifiedStream::Payload(Incoming {
                 send,
                 recv,
                 revision,
                 text,
                 png,
-            })
+            }))
         });
     }
 
     fn receive_payload(&mut self, incoming: Incoming) {
-        if incoming.revision.generation != self.state.generation
+        if self.file.assigned == Some(incoming.revision)
+            || incoming.revision.generation != self.state.generation
             || incoming.revision.version < self.state.version
             || incoming.revision.version <= self.state.received_version
         {
@@ -694,12 +1062,37 @@ impl Worker {
                     self.receive_payload(incoming);
                 }
             }
+            JobResult::FilesCandidate(version, result) => {
+                if self.state.observed == Some(version)
+                    && self.jobs.files_probe.take().is_some()
+                    && self.file.ready
+                    && self.service.platform.version().ok() == Some(version)
+                {
+                    match result {
+                        Ok(Some(files))
+                            if file_wire::validate_names(files.descriptions()).is_ok() =>
+                        {
+                            let count = files.descriptions().len() as u32;
+                            self.file.pending = Some(files);
+                            self.offer(version, Some(count))?;
+                        }
+                        Ok(None) => {}
+                        _ => self.file.failed = true,
+                    }
+                }
+            }
             JobResult::Written(revision, result) => {
-                if *self.expected.borrow() == Some((revision, false)) {
+                if *self.expected.borrow() == Some((revision, false))
+                    || self.file.assigned == Some(revision) && self.target.borrow().is_some()
+                {
                     self.jobs.write = None;
                     match result {
                         Ok(Some(version)) => self.state.observed = Some(version),
                         Ok(None) => {}
+                        Err(_) if self.file.assigned == Some(revision) => {
+                            self.target.send_replace(None);
+                            self.file.failed = true;
+                        }
                         Err(_) => self.healthy = false,
                     }
                 }
@@ -715,6 +1108,14 @@ impl Worker {
         if self.update_local(preference.0).is_err() {
             return;
         }
+        let mut file_enabled = self.service.files_enabled.clone();
+        let mut file_preference = file_enabled.as_mut().map(|rx| *rx.borrow_and_update());
+        if self
+            .set_files_enabled(file_preference.is_some_and(|value| value.0))
+            .is_err()
+        {
+            return;
+        }
         let mut tick = interval(POLL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -728,6 +1129,23 @@ impl Worker {
                     if toggled_off_and_on && self.update_local(false).is_err() { break; }
                     self.update_local(current.0)
                 }
+                selected = file_preference_change(&mut file_enabled) => {
+                    let Some(selected) = selected else {
+                        file_enabled = None;
+                        if self.file.enabled && self.set_files_enabled(false).is_err() { break; }
+                        self.report();
+                        continue;
+                    };
+                    if selected.0 && file_preference.is_some_and(|preference| preference.0)
+                        && self.set_files_enabled(false).is_err()
+                    {
+                        break;
+                    }
+                    file_preference = Some(selected);
+                    let result = self.set_files_enabled(selected.0);
+                    self.report();
+                    result
+                }
                 message = messages.recv() => {
                     let Some(message) = message else { break; };
                     self.process(message)
@@ -737,7 +1155,22 @@ impl Worker {
                     self.finish_job(result)
                 }
                 header = self.headers.join_next(), if !self.headers.is_empty() => {
-                    if let Some(Ok(Some(incoming))) = header { self.receive_payload(incoming); }
+                    match header {
+                        Some(Ok(Some(ClassifiedStream::Payload(incoming)))) => self.receive_payload(incoming),
+                        Some(Ok(Some(ClassifiedStream::Files(send, recv))))
+                            if self.v3 && self.file.ready
+                                && self.file_server.as_ref().is_none_or(JoinHandle::is_finished) =>
+                        {
+                            let source = self.source.subscribe();
+                            let batches = self.incoming_batch.clone();
+                            let reading = Arc::new(AtomicBool::new(false));
+                            self.file_reading = reading.clone();
+                            self.file_server = Some(tokio::spawn(async move {
+                                let _ = files::serve(send, recv, source, batches, reading).await;
+                            }));
+                        }
+                        _ => {}
+                    }
                     Ok(())
                 }
                 stream = self.connection.accept_bi(), if self.headers.len() < 4 => {
@@ -745,7 +1178,14 @@ impl Worker {
                     self.read_stream_header(send, recv);
                     Ok(())
                 }
-                _ = tick.tick(), if self.jobs.write.is_none() => self.check_clipboard(),
+                _ = tick.tick() => {
+                    self.report();
+                    if self.jobs.write.is_none() {
+                        self.check_clipboard()
+                    } else {
+                        Ok(())
+                    }
+                }
             };
             if result.is_err() {
                 self.reset();
@@ -760,7 +1200,19 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.expected.send_replace(None);
+        self.revoke_file();
+        if let Some(task) = self.file_server.take() {
+            task.abort();
+        }
     }
+}
+
+async fn file_preference_change(enabled: &mut Option<PreferenceReceiver>) -> Option<(bool, u64)> {
+    let Some(enabled) = enabled else {
+        return std::future::pending().await;
+    };
+    enabled.changed().await.ok()?;
+    Some(*enabled.borrow_and_update())
 }
 
 fn header(revision: Revision, text: usize, png: usize) -> [u8; HEADER + 1] {
@@ -775,18 +1227,12 @@ fn header(revision: Revision, text: usize, png: usize) -> [u8; HEADER + 1] {
 
 async fn read_header(recv: &mut RecvStream) -> Result<(Revision, usize, usize)> {
     let mut bytes = [0; HEADER + 1];
-    recv.read_exact(&mut bytes).await?;
+    recv.read_exact(&mut bytes[1..]).await?;
     let generation = u64::from_be_bytes(bytes[1..9].try_into()?);
     let version = u64::from_be_bytes(bytes[9..17].try_into()?);
     let text = u32::from_be_bytes(bytes[17..21].try_into()?) as usize;
     let png = u32::from_be_bytes(bytes[21..].try_into()?) as usize;
-    if bytes[0] != DATA_STREAM
-        || generation == 0
-        || version == 0
-        || text > TEXT_LIMIT
-        || png > PNG_LIMIT
-        || text + png == 0
-    {
+    if generation == 0 || version == 0 || text > TEXT_LIMIT || png > PNG_LIMIT || text + png == 0 {
         return Err("剪贴板数据头无效。".into());
     }
     Ok((

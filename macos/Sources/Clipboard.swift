@@ -106,8 +106,7 @@ enum ClipboardStatus {
 
 // Called on the main dispatch queue by the Model and Session.
 final class ClipboardSync {
-  // Finder copies files as plain-text basenames plus file URL flavors. Files are
-  // outside the clipboard scope, matching the Windows CF_HDROP filter.
+  // Classify file references before reading any text or bitmap flavor.
   private static let filePasteboardTypes: Set<NSPasteboard.PasteboardType> = [
     .fileURL,
     NSPasteboard.PasteboardType("NSFilenamesPboardType"),
@@ -123,6 +122,8 @@ final class ClipboardSync {
   private let session: Session
   private let tunnel: InputTunnel
   private let pasteboard: NSPasteboard
+  private let files: ClipboardFiles
+  private let fileInspector = DispatchQueue(label: "clipboard.file-metadata")
   private let encoder = OperationQueue()
   private let decoder = OperationQueue()
   private var poll: DispatchSourceTimer?
@@ -137,6 +138,10 @@ final class ClipboardSync {
   private var sequence = UInt64(0)
   private var baseline = 0
   private var pending: (sequence: UInt64, text: Data, image: Data?)?
+  private var pendingFiles: (UInt64, [ClipboardLocalFile])?
+  private var pendingRemoteFile: ClipboardAssignment?
+  private var inspectingFileVersion: Int?
+  var fileStatusChanged: ((ClipboardFilesStatus) -> Void)?
   private var announced: [ObjectIdentifier: ClipboardTransfer] = [:]
   private var waitingBody: ClipboardTransfer?
   private var receiving: ClipboardTransfer?
@@ -150,17 +155,25 @@ final class ClipboardSync {
   var statusChanged: ((ClipboardStatus) -> Void)?
   var issue: ((String) -> Void)?
   var progressChanged: ((Double?, (() -> Void)?) -> Void)?
+  var fileProgressChanged: ((Double?, (() -> Void)?) -> Void)?
 
-  init(session: Session, tunnel: InputTunnel, enabled: Bool, pasteboard: NSPasteboard = .general) {
+  init(
+    session: Session, tunnel: InputTunnel, enabled: Bool, filesEnabled: Bool = false,
+    pasteboard: NSPasteboard = .general
+  ) {
     self.session = session
     self.tunnel = tunnel
     self.pasteboard = pasteboard
+    files = ClipboardFiles(session, tunnel, pasteboard, enabled: filesEnabled)
     localOn = enabled
     for worker in [encoder, decoder] {
       worker.maxConcurrentOperationCount = 1
       worker.qualityOfService = .userInitiated
     }
 
+    files.issue = { [weak self] in self?.issue?($0) }
+    files.status = { [weak self] in self?.fileStatusChanged?($0) }
+    files.progress = { [weak self] in self?.fileProgressChanged?($0, $1) }
     session.clipboardReady = { [weak self] in self?.connected() }
     session.clipboardControl = { [weak self] in self?.control($0) }
     tunnel.dataStream = { [weak self, weak tunnel] stream in
@@ -171,6 +184,7 @@ final class ClipboardSync {
   private func connected() {
     established = true
     session.sendClipboard(.State(localOn))
+    files.connected()
     publish()
   }
 
@@ -182,6 +196,13 @@ final class ClipboardSync {
     reconcile()
   }
 
+  func setFilesEnabled(_ value: Bool) {
+    let owned = files.ownsVersion(pasteboard.changeCount)
+    files.setEnabled(value)
+    if !value { clearUnassignedFiles() }
+    if owned { baseline = pasteboard.changeCount }
+  }
+
   func stop() {
     established = false
     remoteOn = false
@@ -189,10 +210,13 @@ final class ClipboardSync {
     session.clipboardReady = nil
     session.clipboardControl = nil
     tunnel.dataStream = nil
+    tunnel.fileStream = nil
     publish()
   }
 
   private func reset() {
+    files.clipboardReset()
+    clearUnassignedFiles()
     generation = 0
     version = 0
     startedRevision = 0
@@ -205,6 +229,12 @@ final class ClipboardSync {
     retireJobs()
     poll?.cancel()
     poll = nil
+  }
+
+  private func clearUnassignedFiles() {
+    pendingFiles = nil
+    pendingRemoteFile = nil
+    inspectingFileVersion = nil
   }
 
   private func retireJobs() {
@@ -250,6 +280,7 @@ final class ClipboardSync {
   private func arm() {
     guard !armed else { return }
     armed = true
+    files.clipboardReady(generation)
     publish()
   }
 
@@ -268,14 +299,19 @@ final class ClipboardSync {
       guard generation != 0, generation == value, !armed else { return }
       if session.controller { session.sendClipboard(.Ready(value)) }
       arm()
+    case .FileState, .FileBegin, .FileReady:
+      let owned = files.ownsVersion(pasteboard.changeCount)
+      files.control(event)
+      if !files.ready { clearUnassignedFiles() }
+      if owned && !files.ownsVersion(pasteboard.changeCount) { baseline = pasteboard.changeCount }
     case .Offer(let offer):
       guard session.controller, armed, offer.generation == generation,
-        offer.sequence > remoteSequence
+        offer.sequence > remoteSequence, validFileKind(offer.kind, offer.fileCount)
       else { return }
       remoteSequence = offer.sequence
-      assign(offer.sequence, controller: false)
+      assign(offer.sequence, controller: false, fileCount: offer.fileCount)
     case .Assign(let assignment):
-      guard !session.controller, armed else { return }
+      guard !session.controller, armed, validFileKind(assignment.kind, assignment.fileCount) else { return }
       assigned(assignment)
     case .Cancel(let cancellation):
       guard cancellation.generation == generation, cancellation.version == latest?.version
@@ -284,16 +320,25 @@ final class ClipboardSync {
     }
   }
 
-  private func assign(_ originSequence: UInt64, controller: Bool) {
+  private func validFileKind(_ kind: ClipboardKind?, _ count: Int?) -> Bool {
+    guard kind == .file else { return count == nil }
+    return files.ready && count.map { (1...ClipboardFileWire.maxCount).contains($0) } == true
+  }
+
+  private func assign(_ originSequence: UInt64, controller: Bool, fileCount: Int? = nil) {
     let assignment = ClipboardAssignment(
       generation: generation, sequence: originSequence, version: version + 1,
-      controller: controller)
+      controller: controller, kind: fileCount == nil ? nil : .file, fileCount: fileCount)
     session.sendClipboard(.Assign(assignment))
     assigned(assignment)
   }
 
   private func assigned(_ assignment: ClipboardAssignment) {
     guard assignment.generation == generation, assignment.version > version else { return }
+    let owned = files.ownsVersion(pasteboard.changeCount)
+    files.revoke(preservePending: assignment.kind == .file && assignment.controller == session.controller)
+    if owned { baseline = pasteboard.changeCount }
+    pendingRemoteFile = nil
     version = assignment.version
     latest = assignment
     cancelled = false
@@ -305,7 +350,7 @@ final class ClipboardSync {
     if let readyPayload, readyPayload.0.version < version { self.readyPayload = nil }
     if let waitingBody, let header = waitingBody.header {
       if header.version < version
-        || (header.version == version && assignment.controller == session.controller)
+        || (header.version == version && (assignment.controller == session.controller || assignment.kind == .file))
       {
         retire(waitingBody, incoming: true)
       } else if header.version == version {
@@ -314,6 +359,18 @@ final class ClipboardSync {
       }
     }
 
+    if let count = assignment.fileCount {
+      if assignment.controller == session.controller {
+        guard let (number, selected) = pendingFiles, number == assignment.sequence, selected.count == count
+        else { cancel(assignment.version); return }
+        pendingFiles = nil
+        files.assignedSource(assignment.version, selected, systemVersion: baseline)
+      } else {
+        pendingRemoteFile = assignment
+        applyFileReady()
+      }
+      return
+    }
     if assignment.controller == session.controller {
       guard let snapshot = pending, snapshot.sequence == assignment.sequence else { return }
       pending = nil
@@ -338,6 +395,8 @@ final class ClipboardSync {
   private func tick() {
     observe()
     let now = ProcessInfo.processInfo.systemUptime
+    files.tick(now)
+    applyFileReady()
     for candidate in Array(announced.values) where now - candidate.started > 5 {
       retire(candidate, incoming: true)
     }
@@ -358,7 +417,19 @@ final class ClipboardSync {
     // A write by this adapter updates the baseline synchronously.
     guard armed, pasteboard.changeCount != baseline else { return }
     let observed = pasteboard.changeCount
-    let fileCopy = Self.isFileCopy(pasteboard.types)
+    if files.ownsVersion(observed) { baseline = observed; return }
+    if latest?.kind == .file { cancel(version) }
+    pendingFiles = nil
+    inspectingFileVersion = nil
+    let types = pasteboard.types
+    let fileCopy = Self.isFileCopy(types)
+    if fileCopy, types?.contains(remoteType) != true, files.mayOffer(observed) {
+      pending = nil
+      baseline = observed
+      preserveLocalThrough = version
+      inspectFiles(observed, types: types ?? [])
+      return
+    }
     let text =
       fileCopy ? Data() : pasteboard.string(forType: .string).map { Data($0.utf8) } ?? Data()
     let jpeg = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
@@ -393,8 +464,61 @@ final class ClipboardSync {
     }
   }
 
+  private func inspectFiles(_ observed: Int, types: [NSPasteboard.PasteboardType]) {
+    guard !types.contains(where: { $0.rawValue.localizedCaseInsensitiveContains("promise") }),
+      let items = pasteboard.pasteboardItems, (1...ClipboardFileWire.maxCount).contains(items.count)
+    else { return }
+    let urls = items.compactMap { $0.string(forType: .fileURL).flatMap(URL.init(string:)) }
+    guard urls.count == items.count, pasteboard.changeCount == observed else { return }
+    inspectingFileVersion = observed
+    let clipboardGeneration = generation
+    let fileGeneration = files.currentGeneration
+    fileInspector.async { [weak self] in
+      let selected = Result { () throws -> [ClipboardLocalFile] in
+        let files = try urls.map(ClipboardLocalFile.init)
+        _ = try ClipboardFileWire.manifest(files.map(\.description))
+        return files
+      }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.inspectingFileVersion == observed else { return }
+        self.inspectingFileVersion = nil
+        guard self.armed, self.files.mayOffer(observed), self.generation == clipboardGeneration,
+          self.files.currentGeneration == fileGeneration, self.pasteboard.changeCount == observed
+        else { return }
+        switch selected {
+        case .failure(let error): self.files.failed(error.localizedDescription)
+        case .success(let selected):
+          self.sequence += 1
+          self.pendingFiles = (self.sequence, selected)
+          if self.session.controller {
+            self.assign(self.sequence, controller: true, fileCount: selected.count)
+          } else {
+            self.session.sendClipboard(.Offer(.init(
+              generation: self.generation, sequence: self.sequence, kind: .file,
+              fileCount: selected.count)))
+          }
+        }
+      }
+    }
+  }
+
+  private func applyFileReady() {
+    guard armed, !cancelled, pending == nil, pendingFiles == nil, inspectingFileVersion == nil,
+      let entry = pendingRemoteFile,
+      let count = entry.fileCount, entry == latest, entry.version > preserveLocalThrough,
+      pasteboard.changeCount == baseline else { return }
+    pendingRemoteFile = nil
+    do {
+      baseline = try files.publish(entry.version, count: count, marker: remoteType, baseline: baseline)
+    } catch {
+      files.failed(error.localizedDescription)
+      cancel(entry.version)
+    }
+  }
+
   private func applyReady() {
-    guard armed, !cancelled, pending == nil, let latest, latest.controller != session.controller,
+    guard armed, !cancelled, pending == nil, pendingFiles == nil, inspectingFileVersion == nil,
+      let latest, latest.kind == nil, latest.controller != session.controller,
       let (header, body) = readyPayload, header.version == latest.version,
       header.version > preserveLocalThrough, header.generation == generation,
       pasteboard.changeCount == baseline
@@ -423,6 +547,12 @@ final class ClipboardSync {
     }
     guard revision == latest?.version else { return }
     cancelled = true
+    if latest?.kind == .file {
+      let owned = files.ownsVersion(pasteboard.changeCount)
+      files.revoke()
+      if owned { baseline = pasteboard.changeCount }
+      pendingRemoteFile = nil
+    }
     encoder.cancelAllOperations()
     decoder.cancelAllOperations()
     if let receiving, receiving.header?.version == revision { retire(receiving, incoming: true) }
@@ -467,7 +597,7 @@ final class ClipboardSync {
       }
       transfer.header = header
       if self.armed, header.version == self.version,
-        let latest = self.latest, latest.controller != self.session.controller, !self.cancelled
+        let latest = self.latest, latest.kind == nil, latest.controller != self.session.controller, !self.cancelled
       {
         self.readBody(transfer, header: header)
       } else if header.version > self.version,
@@ -625,7 +755,7 @@ final class ClipboardProgress: NSObject {
   private var indicator: NSProgressIndicator?
   private var cancel: (() -> Void)?
 
-  @MainActor func update(_ fraction: Double?, cancel: (() -> Void)?, snapshot: Snapshot) {
+  @MainActor func update(_ fraction: Double?, cancel: (() -> Void)?, snapshot: Snapshot, files: Bool = false) {
     self.cancel = cancel
     guard let fraction else {
       panel?.orderOut(nil)
@@ -637,7 +767,9 @@ final class ClipboardProgress: NSObject {
       let panel = NSPanel(
         contentRect: NSRect(x: 0, y: 0, width: 284, height: 82),
         styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-      panel.title = snapshot.t("接收剪贴板图片", "Receiving clipboard image")
+      panel.title = files
+        ? snapshot.t("接收剪贴板文件", "Receiving clipboard files")
+        : snapshot.t("接收剪贴板图片", "Receiving clipboard image")
       panel.level = .floating
       panel.hidesOnDeactivate = false
       let indicator = NSProgressIndicator(frame: NSRect(x: 18, y: 46, width: 248, height: 16))

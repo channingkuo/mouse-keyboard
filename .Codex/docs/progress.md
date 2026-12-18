@@ -10,6 +10,12 @@
 
 ## 已完成
 
+- 2026-12-18 M4 文件复制正式接入 checkpoint（[#3](https://github.com/channingkuo/mouse-keyboard/issues/3)）。双端默认关闭的「共享剪贴板文件」已接入菜单和配置。使用认证 v3 会话、独立文件代次和有界读取流。Offer/Assign 只增加文件类型和数量，Finder 可据此创建延迟项，文件名与长度留在按需 Describe 中。macOS 用目录句柄核对占位、暂存和禁止覆盖提交；Windows 由独立 OLE STA 发布虚拟文件，文件资源管理器管理目的地。
+- Rust 四项检查和 41 项本机测试、Windows x64 交叉 Clippy、macOS 发布构建和自检，以及 v1/v2 回归和 [v3 正式 Swift/Rust 双向回环](../../protocol/test_clipboard_files.sh)通过。v3 以隔离剪贴板和真实 FSEvents 模拟 Finder 创建事件，验证多选、空文件、重复粘贴和双向正文。待补实际 Finder 与 Windows 资源管理器、macOS 12、双机输入时延及文件来源属性验证。
+
+- 2026-12-18 M4 文件复制原型 checkpoint（[#3](https://github.com/channingkuo/mouse-keyboard/issues/3)）。按[文件复制设计](../../docs/superpowers/specs/2026-12-18-m4-file-copy-design.md)先验证双端原生粘贴。复制时发布文件条目，目标确认粘贴或读取流正文时才取内容。独立原型便于先核实 Finder 占位事件和资源管理器的流生命周期，再接入正式 v3 会话。[原型与复测步骤](../../scripts/clipboard-file-probe/README.md)。
+- Finder 原型在当前 macOS 通过隔离剪贴板自检，覆盖延迟生成、占位不齐超时及重复批次。Windows 原型通过 x64 交叉编译。Rust 四项检查、39 项本机测试、macOS 发布构建和自检、既有 v1/v2 互通回环均通过。待验证真实 Finder 和 Windows 资源管理器的标准粘贴，特别是多文件、取消及流释放。
+
 - 2026-12-18 v0.5.1 发版准备 checkpoint。v0.5.0 的发布 PR 合并后在版本检查失败：合并提交版本未高于 `release` 上一提交。将 workspace 与锁文件版本升至 0.5.1，迁移版本说明并补记 Rust 1.100 Clippy 修复。本机 Rust 格式、Clippy 与 39 项测试通过，Windows 打包由发布工作流验证。
 
 - 2026-12-18 v0.5.0 发版准备 checkpoint。同步 workspace 与锁文件版本，补齐版本说明。本机 Rust 四项检查（39 项测试）、macOS Swift 发布构建和自检、Swift/Rust 协议及 v1 兼容、多流与剪贴板回环通过。三平台安装包由发布工作流验证，实机跨设备剪贴板与输入时延仍待验收。

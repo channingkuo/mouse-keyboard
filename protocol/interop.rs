@@ -161,6 +161,7 @@ async fn exercise(dial: bool) {
                 epoch: 7,
             },
             input_v2: None,
+            input_v3: None,
         })
         .unwrap();
         if offer_v2 {
@@ -275,7 +276,7 @@ async fn exercise_clipboard(fixture: &str, swift_dials: bool) {
         Ipv4Addr::LOCALHOST,
         focus,
         Some(board.clone()),
-        settings,
+        (settings, watch::channel((false, 0)).1),
     )
     .unwrap();
 
@@ -385,4 +386,175 @@ async fn exercise_clipboard(fixture: &str, swift_dials: bool) {
         }
     }
     panic!("Swift clipboard fixture did not complete teardown");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires the production Swift v3 clipboard file fixture"]
+async fn native_file_interop() {
+    let fixture = std::env::var("SWIFT_CLIPBOARD_FIXTURE").unwrap();
+    for swift_dials in [true, false] {
+        tokio::time::timeout(
+            Duration::from_secs(25),
+            exercise_files(&fixture, swift_dials),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("file interop timed out (Swift dials: {swift_dials})"));
+    }
+}
+
+async fn exercise_files(fixture: &str, swift_dials: bool) {
+    use super::{Desired, Focus, Sharing};
+    use crate::{
+        clipboard::{
+            tests::{TestFileBoard, TestSelection},
+            FileDescription,
+        },
+        store::fingerprint,
+        test_input::FakeInput,
+        Peer,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    };
+    use tokio::{sync::watch, time::sleep};
+
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let rust = Arc::new(Identity::generate().unwrap());
+    let swift = Identity::generate().unwrap();
+    let peer = Peer {
+        id: swift.id,
+        name: "Swift file fixture".into(),
+        role: if swift_dials {
+            Role::Server
+        } else {
+            Role::Client
+        },
+        fingerprint: fingerprint(&swift.cert()),
+    };
+    let board = Arc::new(TestFileBoard::default());
+    let (_clipboard, clipboard) = watch::channel((true, 0));
+    let (_files, files) = watch::channel((true, 0));
+    let (_focus, focus) = watch::channel(Focus::default());
+    let service = Sharing::start(
+        Arc::new(FakeInput::default()),
+        rust.clone(),
+        Ipv4Addr::LOCALHOST,
+        focus,
+        Some(board.clone()),
+        (clipboard, files),
+    )
+    .unwrap();
+
+    let port = if swift_dials {
+        service.update(Desired {
+            enabled: true,
+            role: Role::Client,
+            controller: Some(peer.clone()),
+            ..Desired::default()
+        });
+        loop {
+            if let Some(port) = service.report().port {
+                break port;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    } else {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let pin: String = fingerprint(&rust.cert())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut child = Child(
+        Command::new(fixture)
+            .args([
+                "--clipboard-file-interop",
+                if swift_dials { "dial" } else { "listen" },
+                &port.to_string(),
+                &rust.id.to_string(),
+                &pin,
+            ])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    serde_json::to_writer(child.0.stdin.take().unwrap(), &swift).unwrap();
+    let stdout = child.0.stdout.take().unwrap();
+    let (sender, mut events) = mpsc::channel(8);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    if !swift_dials {
+        assert_eq!(events.recv().await.as_deref(), Some("ready"));
+        service.update(Desired {
+            enabled: true,
+            role: Role::Server,
+            target: Some((peer, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))),
+            ..Desired::default()
+        });
+    }
+    assert_eq!(events.recv().await.as_deref(), Some("file-ready"));
+
+    let reads = Arc::new(AtomicU64::new(0));
+    board.copy(Arc::new(TestSelection {
+        files: vec![
+            FileDescription {
+                name: "图.bin".into(),
+                length: 300_000,
+            },
+            FileDescription {
+                name: "空.txt".into(),
+                length: 0,
+            },
+        ],
+        reads: reads.clone(),
+        changed: AtomicBool::new(false),
+    }));
+    assert_eq!(events.recv().await.as_deref(), Some("pasted"));
+    assert_eq!(reads.load(Ordering::Relaxed), 600_000);
+
+    let remote = loop {
+        if let Some(remote) = board.remote() {
+            break remote;
+        }
+        assert!(child.0.try_wait().unwrap().is_none());
+        sleep(Duration::from_millis(20)).await;
+    };
+    tokio::task::spawn_blocking(move || {
+        let files = remote.describe().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "原件.bin");
+        assert_eq!(files[0].length, 65_537);
+        let data = remote.open(0).unwrap();
+        let mut body = vec![0; 65_537];
+        data.read(0, &mut body).unwrap();
+        assert!(body
+            .into_iter()
+            .enumerate()
+            .all(|(index, byte)| byte == (index * 3) as u8));
+    })
+    .await
+    .unwrap();
+    service.stop().await.unwrap();
+    assert_eq!(events.recv().await.as_deref(), Some("passed"));
+    assert!(child.0.wait().unwrap().success());
+    eprintln!("Production Swift/Rust file clipboard passed (Swift dials: {swift_dials})");
 }

@@ -32,6 +32,7 @@ use crate::{
 
 pub(crate) const INPUT_V1: &[u8] = b"mouse-keyboard/input/1";
 pub(crate) const INPUT_V2: &[u8] = b"mouse-keyboard/input/2";
+pub(crate) const INPUT_V3: &[u8] = b"mouse-keyboard/input/3";
 const CONTROL_MARKER: u8 = 0x49;
 type PendingStreams = tokio::task::JoinSet<Option<(SendStream, RecvStream)>>;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -44,6 +45,7 @@ pub(crate) struct Channel {
     pub recv: RecvStream,
     pub(crate) connection: Connection,
     pub(crate) v2: bool,
+    pub(crate) v3: bool,
     _unclassified: Option<PendingStreams>,
     _endpoint: Endpoint,
 }
@@ -76,11 +78,13 @@ pub(crate) fn listen_with_protocols(
     tls.session_storage = Arc::new(NoServerSessionStorage {});
 
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(if protocols.contains(&INPUT_V2) {
-        transport_v2()
-    } else {
-        transport(1)
-    });
+    config.transport_config(
+        if protocols.contains(&INPUT_V2) || protocols.contains(&INPUT_V3) {
+            transport_v2()
+        } else {
+            transport(1)
+        },
+    );
     config.migration(false);
     Ok(Endpoint::server(config, addr.into())?)
 }
@@ -96,7 +100,9 @@ pub(crate) async fn accept(endpoint: &Endpoint) -> Result<Channel> {
         if !lan_address(connection.remote_address()) {
             return Err("输入共享仅接受局域网 IPv4 地址。".into());
         }
-        let v2 = negotiated_protocol(&connection).as_deref() == Some(INPUT_V2);
+        let protocol = negotiated_protocol(&connection);
+        let v3 = protocol.as_deref() == Some(INPUT_V3);
+        let v2 = v3 || protocol.as_deref() == Some(INPUT_V2);
         let mut unclassified = v2.then(tokio::task::JoinSet::new);
         let (send, recv) = if let Some(streams) = &mut unclassified {
             accept_control(&connection, streams).await?
@@ -108,6 +114,7 @@ pub(crate) async fn accept(endpoint: &Endpoint) -> Result<Channel> {
             recv,
             connection,
             v2,
+            v3,
             _unclassified: unclassified,
             _endpoint: endpoint.clone(),
         })
@@ -149,17 +156,21 @@ pub(crate) async fn dial_with_protocols(
     tls.resumption = rustls::client::Resumption::disabled();
 
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(if protocols.contains(&INPUT_V2) {
-        transport_v2()
-    } else {
-        transport(0)
-    });
+    config.transport_config(
+        if protocols.contains(&INPUT_V2) || protocols.contains(&INPUT_V3) {
+            transport_v2()
+        } else {
+            transport(0)
+        },
+    );
     let endpoint = Endpoint::client(bind.into())?;
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let connection = endpoint
             .connect_with(config, address.into(), SERVER_NAME)?
             .await?;
-        let v2 = negotiated_protocol(&connection).as_deref() == Some(INPUT_V2);
+        let protocol = negotiated_protocol(&connection);
+        let v3 = protocol.as_deref() == Some(INPUT_V3);
+        let v2 = v3 || protocol.as_deref() == Some(INPUT_V2);
         let (mut send, recv) = connection.open_bi().await?;
         if v2 {
             send.set_priority(8)?;
@@ -170,6 +181,7 @@ pub(crate) async fn dial_with_protocols(
             recv,
             connection,
             v2,
+            v3,
             _unclassified: None,
             _endpoint: endpoint,
         })

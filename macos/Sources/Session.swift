@@ -49,14 +49,21 @@ struct Welcome: Codable {
   let size: Size
   let gate: Gate
   var inputV2: Bool? = nil
+  var inputV3: Bool? = nil
 }
+
+enum ClipboardKind: String, Codable { case file }
 
 struct ClipboardOffer: Codable {
   let generation, sequence: UInt64
+  var kind: ClipboardKind? = nil
+  var fileCount: Int? = nil
 }
 struct ClipboardAssignment: Codable, Equatable {
   let generation, sequence, version: UInt64
   let controller: Bool
+  var kind: ClipboardKind? = nil
+  var fileCount: Int? = nil
 }
 struct ClipboardCancellation: Codable {
   let generation, version: UInt64
@@ -67,11 +74,14 @@ enum ClipboardControl: Codable {
   case State(Bool)
   case Begin(UInt64)
   case Ready(UInt64)
+  case FileState(Bool)
+  case FileBegin(UInt64)
+  case FileReady(UInt64)
   case Offer(ClipboardOffer)
   case Assign(ClipboardAssignment)
   case Cancel(ClipboardCancellation)
 
-  private enum Key: String, CodingKey { case State, Begin, Ready, Offer, Assign, Cancel }
+  private enum Key: String, CodingKey { case State, Begin, Ready, FileState, FileBegin, FileReady, Offer, Assign, Cancel }
 
   init(from decoder: Decoder) throws {
     let box = try decoder.container(keyedBy: Key.self)
@@ -82,6 +92,9 @@ enum ClipboardControl: Codable {
     case .State: self = .State(try box.decode(Bool.self, forKey: key))
     case .Begin: self = .Begin(try box.decode(UInt64.self, forKey: key))
     case .Ready: self = .Ready(try box.decode(UInt64.self, forKey: key))
+    case .FileState: self = .FileState(try box.decode(Bool.self, forKey: key))
+    case .FileBegin: self = .FileBegin(try box.decode(UInt64.self, forKey: key))
+    case .FileReady: self = .FileReady(try box.decode(UInt64.self, forKey: key))
     case .Offer: self = .Offer(try box.decode(ClipboardOffer.self, forKey: key))
     case .Assign: self = .Assign(try box.decode(ClipboardAssignment.self, forKey: key))
     case .Cancel: self = .Cancel(try box.decode(ClipboardCancellation.self, forKey: key))
@@ -94,6 +107,9 @@ enum ClipboardControl: Codable {
     case .State(let value): try box.encode(value, forKey: .State)
     case .Begin(let value): try box.encode(value, forKey: .Begin)
     case .Ready(let value): try box.encode(value, forKey: .Ready)
+    case .FileState(let value): try box.encode(value, forKey: .FileState)
+    case .FileBegin(let value): try box.encode(value, forKey: .FileBegin)
+    case .FileReady(let value): try box.encode(value, forKey: .FileReady)
     case .Offer(let value): try box.encode(value, forKey: .Offer)
     case .Assign(let value): try box.encode(value, forKey: .Assign)
     case .Cancel(let value): try box.encode(value, forKey: .Cancel)
@@ -108,10 +124,11 @@ final class Session {
   let peer: String
   let size: Size
   private let advertisesInputV2: Bool
+  private let supportsInputV3: Bool
   let service: Service
   private let adopted: Data?
   let tunnel: InputTunnel?
-  var upgradesInput: (() -> Void)?
+  var upgradesInput: ((Service) -> Void)?
   var clipboardReady: (() -> Void)?
   var clipboardControl: ((ClipboardControl) -> Void)?
   private(set) var remote: Size?
@@ -129,7 +146,8 @@ final class Session {
 
   init(
     _ connection: NWConnection, controller: Bool, id: String, peer: String, size: Size,
-    focused: Bool, advertisesInputV2: Bool = false, service: Service = .input,
+    focused: Bool, advertisesInputV2: Bool = false, supportsInputV3: Bool = false,
+    service: Service = .input,
     adopted: Data? = nil, tunnel: InputTunnel? = nil
   ) {
     stream = Stream(connection)
@@ -139,6 +157,7 @@ final class Session {
     self.size = size
     self.focused = focused
     self.advertisesInputV2 = advertisesInputV2
+    self.supportsInputV3 = supportsInputV3
     self.service = service
     self.adopted = adopted
     self.tunnel = tunnel
@@ -149,7 +168,7 @@ final class Session {
       guard let self else { return }
       if self.controller {
         let hello = try frame(["Hello": self.id])
-        self.stream.send(self.service == .inputV2 ? Data([0x49]) + hello : hello)
+        self.stream.send(self.service.multiplexed ? Data([0x49]) + hello : hello)
       }
     }
     stream.message = { [weak self] bytes in try self?.process(bytes) }
@@ -176,7 +195,7 @@ final class Session {
     heartbeat?.cancel()
     heartbeat = nil
     connected = false
-    if let tunnel, service == .inputV2 {
+    if let tunnel, service.multiplexed {
       stream.finish { [stream] in
         stream.cancel()
         tunnel.stop()
@@ -187,7 +206,7 @@ final class Session {
     }
   }
   func sendClipboard(_ control: ClipboardControl) {
-    guard connected, service == .inputV2, let bytes = try? frame(["Clipboard": control])
+    guard connected, service.multiplexed, let bytes = try? frame(["Clipboard": control])
     else { return }
     stream.send(bytes)
   }
@@ -226,7 +245,7 @@ final class Session {
         else { throw invalid }
         if service == .input && hello.inputV2 == true, let upgrade = upgradesInput {
           upgradesInput = nil
-          upgrade()
+          upgrade(supportsInputV3 && hello.inputV3 == true ? .inputV3 : .inputV2)
           return
         }
         remote = hello.size
@@ -236,13 +255,14 @@ final class Session {
           throw invalid
         }
         let welcome = Welcome(
-          id: id, size: size, gate: gate, inputV2: advertisesInputV2 ? true : nil)
+          id: id, size: size, gate: gate, inputV2: advertisesInputV2 ? true : nil,
+          inputV3: advertisesInputV2 && supportsInputV3 ? true : nil)
         stream.send(try frame(["Welcome": welcome]))
       }
       connected = true
       try changed?()
-      if service == .inputV2 { clipboardReady?() }
-    } else if service == .inputV2,
+      if service.multiplexed { clipboardReady?() }
+    } else if service.multiplexed,
       let controls = try? decoder.decode([String: ClipboardControl].self, from: bytes),
       let control = controls["Clipboard"]
     {
