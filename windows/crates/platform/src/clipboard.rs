@@ -116,8 +116,10 @@ impl ClipboardPlatform for NativeClipboard {
             let text = clipboard_bytes(CF_UNICODETEXT.into(), (MAX_TEXT + 1) * 2)
                 .and_then(|raw| {
                     let words: Vec<_> = raw
-                        .chunks_exact(2)
-                        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| u16::from_le_bytes(*bytes))
                         .take_while(|word| *word != 0)
                         .collect();
                     String::from_utf16(&words).ok()
@@ -324,7 +326,7 @@ fn read_gdi_bitmap() -> Option<Bitmap> {
     if rows != object.bmHeight {
         return None;
     }
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }

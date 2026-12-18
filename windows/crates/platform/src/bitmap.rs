@@ -123,7 +123,7 @@ pub(crate) fn to_dib(image: &Bitmap) -> Vec<u8> {
     put(&mut bytes, 56, 0x7352_4742); // LCS_sRGB
     put(&mut bytes, 108, 4); // LCS_GM_IMAGES
     bytes.reserve(image.rgba.len());
-    for pixel in image.rgba.chunks_exact(4) {
+    for pixel in image.rgba.as_chunks::<4>().0 {
         bytes.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
     }
     bytes
