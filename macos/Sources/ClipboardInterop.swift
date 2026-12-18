@@ -190,4 +190,18 @@ func checkClipboard() throws {
   precondition(ClipboardPayload(text: Data("测试".utf8)).valid)
   precondition(!ClipboardPayload(text: Data([0xff])).valid)
   precondition(!ClipboardPayload(png: Data([137, 80, 78, 71, 13, 10, 26, 10])).valid)
+
+  // Finder stamps a copied file with its basename as plain text plus file URL types.
+  let board = NSPasteboard.withUniqueName()
+  defer { board.releaseGlobally() }
+  let fileItem = NSPasteboardItem()
+  fileItem.setString("photo.png", forType: .string)
+  fileItem.setString("file:///tmp/photo.png", forType: .fileURL)
+  board.clearContents()
+  precondition(board.writeObjects([fileItem]))
+  precondition(ClipboardSync.isFileCopy(board.types))
+  precondition(ClipboardSync.isFileCopy([.string, NSPasteboard.PasteboardType("NSFilenamesPboardType")]))
+  precondition(ClipboardSync.isFileCopy([NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url")]))
+  precondition(!ClipboardSync.isFileCopy([.string, .png]))
+  precondition(!ClipboardSync.isFileCopy([]))
 }

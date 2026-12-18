@@ -106,6 +106,20 @@ enum ClipboardStatus {
 
 // Called on the main dispatch queue by the Model and Session.
 final class ClipboardSync {
+  // Finder copies files as plain-text basenames plus file URL flavors. Files are
+  // outside the clipboard scope, matching the Windows CF_HDROP filter.
+  private static let filePasteboardTypes: Set<NSPasteboard.PasteboardType> = [
+    .fileURL,
+    NSPasteboard.PasteboardType("NSFilenamesPboardType"),
+    NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url"),
+    NSPasteboard.PasteboardType("NSFilesPromisePboardType"),
+  ]
+
+  static func isFileCopy(_ types: [NSPasteboard.PasteboardType]?) -> Bool {
+    guard let types else { return false }
+    return types.contains(where: filePasteboardTypes.contains)
+  }
+
   private let session: Session
   private let tunnel: InputTunnel
   private let pasteboard: NSPasteboard
@@ -344,11 +358,15 @@ final class ClipboardSync {
     // A write by this adapter updates the baseline synchronously.
     guard armed, pasteboard.changeCount != baseline else { return }
     let observed = pasteboard.changeCount
-    let text = pasteboard.string(forType: .string).map { Data($0.utf8) } ?? Data()
+    let fileCopy = Self.isFileCopy(pasteboard.types)
+    let text =
+      fileCopy ? Data() : pasteboard.string(forType: .string).map { Data($0.utf8) } ?? Data()
     let jpeg = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
     let image =
-      pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff)
-      ?? pasteboard.data(forType: jpeg)
+      fileCopy
+      ? nil
+      : pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff)
+        ?? pasteboard.data(forType: jpeg)
     guard pasteboard.changeCount == observed else { return }
     baseline = observed
     let allowedText = text.count <= textLimit ? text : Data()
