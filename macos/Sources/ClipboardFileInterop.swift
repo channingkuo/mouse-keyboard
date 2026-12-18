@@ -111,10 +111,13 @@ final class ClipboardFileInterop {
           self.finish(self.copied ? nil : error)
         }
         let clipboard = ClipboardSync(
-          session: session, tunnel: tunnel, enabled: true, filesEnabled: true, pasteboard: self.pasteboard)
+          session: session, tunnel: tunnel, enabled: false, pasteboard: self.pasteboard)
         self.clipboard = clipboard
         clipboard.fileStatusChanged = { [weak self] status in self?.update(status) }
         clipboard.issue = { [weak self] error in self?.finish(Failure(error)) }
+        session.changed = { [weak clipboard] in
+          DispatchQueue.main.async { clipboard?.setEnabled(true) }
+        }
       }
       session.start()
     }

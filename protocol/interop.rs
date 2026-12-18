@@ -441,7 +441,6 @@ async fn exercise_files(fixture: &str, swift_dials: bool) {
     };
     let board = Arc::new(TestFileBoard::default());
     let (_clipboard, clipboard) = watch::channel((true, 0));
-    let (_files, files) = watch::channel((true, 0));
     let (_focus, focus) = watch::channel(Focus::default());
     let service = Sharing::start(
         Arc::new(FakeInput::default()),
@@ -449,7 +448,7 @@ async fn exercise_files(fixture: &str, swift_dials: bool) {
         Ipv4Addr::LOCALHOST,
         focus,
         Some(board.clone()),
-        (clipboard, files),
+        (clipboard.clone(), clipboard),
     )
     .unwrap();
 

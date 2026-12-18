@@ -10,6 +10,8 @@
 
 ## 已完成
 
+- 2026-12-18 双端合并剪贴板菜单开关。沿用原「共享剪贴板」偏好，双方支持 v3 时由同一开关启用文件复制。保留线上独立文件授权字段，以兼容双开关版本。Rust 四项检查、Windows x64 交叉 Clippy、macOS 发布构建与自检及 v2/v3 剪贴板回环通过。
+
 - 2026-12-18 M4 文件复制正式接入 checkpoint（[#3](https://github.com/channingkuo/mouse-keyboard/issues/3)）。双端默认关闭的「共享剪贴板文件」已接入菜单和配置。使用认证 v3 会话、独立文件代次和有界读取流。Offer/Assign 只增加文件类型和数量，Finder 可据此创建延迟项，文件名与长度留在按需 Describe 中。macOS 用目录句柄核对占位、暂存和禁止覆盖提交；Windows 由独立 OLE STA 发布虚拟文件，文件资源管理器管理目的地。
 - Rust 四项检查和 41 项本机测试、Windows x64 交叉 Clippy、macOS 发布构建和自检，以及 v1/v2 回归和 [v3 正式 Swift/Rust 双向回环](../../protocol/test_clipboard_files.sh)通过。v3 以隔离剪贴板和真实 FSEvents 模拟 Finder 创建事件，验证多选、空文件、重复粘贴和双向正文。待补实际 Finder 与 Windows 资源管理器、macOS 12、双机输入时延及文件来源属性验证。
 

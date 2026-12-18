@@ -214,11 +214,7 @@ final class SharingMenu {
     row(menu, clipboard, checked: s.clipboardEnabled, enabled: s.ready) {
       [model] in model.send("clipboard")
     }
-    row(
-      menu, t("共享剪贴板文件", "Share Clipboard Files"),
-      checked: s.clipboardFilesEnabled, enabled: s.ready && s.clipboardEnabled
-    ) { [model] in model.send("clipboardFiles") }
-    if s.clipboardEnabled && s.clipboardFilesEnabled {
+    if s.clipboardEnabled && s.clipboardStatus == .active {
       switch s.clipboardFilesStatus {
       case .off, .waiting:
         label(menu, t("文件共享 · 等待对端启用", "Clipboard files · Waiting for peer"))

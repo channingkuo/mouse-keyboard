@@ -48,8 +48,6 @@ pub struct Config {
     pub language: Language,
     #[serde(default)]
     pub clipboard_enabled: bool,
-    #[serde(default)]
-    pub clipboard_files_enabled: bool,
     pub peers: Vec<Peer>,
     #[serde(default = "default_discovery_port")]
     pub discovery_port: u16,
@@ -70,7 +68,6 @@ impl Config {
             role: Role::Unselected,
             language: Language::default(),
             clipboard_enabled: false,
-            clipboard_files_enabled: false,
             peers: Vec::new(),
             discovery_port: default_discovery_port(),
             pairing_port: default_pairing_port(),
@@ -331,17 +328,15 @@ mod tests {
         let store = Store::open(dir.path().into()).unwrap();
         let (config, _) = store.load("Studio".into()).unwrap();
         assert!(!config.clipboard_enabled);
-        assert!(!config.clipboard_files_enabled);
         let mut legacy = serde_json::to_value(&config).unwrap();
         legacy.as_object_mut().unwrap().remove("clipboard_enabled");
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("clipboard_files_enabled");
+        legacy.as_object_mut().unwrap().insert(
+            "clipboard_files_enabled".into(),
+            serde_json::Value::Bool(false),
+        );
         write(&dir.path().join("config.json"), &legacy).unwrap();
         let (mut config, _) = store.load("Studio".into()).unwrap();
         assert!(!config.clipboard_enabled);
-        assert!(!config.clipboard_files_enabled);
         config.clipboard_enabled = true;
         store.save(&config).unwrap();
         assert!(store.load("Studio".into()).unwrap().0.clipboard_enabled);

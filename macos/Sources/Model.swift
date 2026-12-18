@@ -174,8 +174,7 @@ final class Model {
     next.role = profile.role
     next.language = profile.language ?? "Chinese"
     next.clipboardEnabled = profile.clipboardEnabled ?? false
-    next.clipboardFilesEnabled = profile.clipboardFilesEnabled ?? false
-    if !next.clipboardEnabled || !next.clipboardFilesEnabled { next.clipboardFilesStatus = .off }
+    if !next.clipboardEnabled { next.clipboardFilesStatus = .off }
     if !next.clipboardEnabled {
       next.clipboardStatus = .off
     } else if clipboard == nil {
@@ -284,11 +283,6 @@ final class Model {
         next.clipboardEnabled = !(profile.clipboardEnabled ?? false)
         try commit(next, restart: false)
         clipboard?.setEnabled(next.clipboardEnabled ?? false)
-      case "clipboardFiles":
-        guard profile.clipboardEnabled == true else { return }
-        next.clipboardFilesEnabled = !(profile.clipboardFilesEnabled ?? false)
-        try commit(next, restart: false)
-        clipboard?.setFilesEnabled(next.clipboardFilesEnabled ?? false)
       case "scan": scan()
       case "toggle":
         if state.enabled {
@@ -504,7 +498,7 @@ final class Model {
     session?.stop()
     session = nil
     state.clipboardStatus = state.clipboardEnabled ? .unavailable : .off
-    state.clipboardFilesStatus = state.clipboardEnabled && state.clipboardFilesEnabled ? .waiting : .off
+    state.clipboardFilesStatus = state.clipboardEnabled ? .waiting : .off
   }
 
   private func upgrade(_ endpoint: NWEndpoint, peer: Peer, service: Service) {
@@ -553,8 +547,7 @@ final class Model {
     }
     if service.multiplexed, let tunnel {
       let sync = ClipboardSync(
-        session: s, tunnel: tunnel, enabled: state.clipboardEnabled,
-        filesEnabled: state.clipboardFilesEnabled)
+        session: s, tunnel: tunnel, enabled: state.clipboardEnabled)
       sync.fileStatusChanged = { [weak self] status in
         guard let self, self.state.clipboardFilesStatus != status else { return }
         self.state.clipboardFilesStatus = status
@@ -585,7 +578,7 @@ final class Model {
       self.state.detail = .peer(peer.name)
       if self.state.clipboardEnabled && s.service == .input {
         self.state.clipboardStatus = .unsupported
-        if self.state.clipboardFilesEnabled { self.state.clipboardFilesStatus = .unsupported }
+        self.state.clipboardFilesStatus = .unsupported
       }
     }
     s.inject = { [weak self] event in try self?.desktop.apply(event) }

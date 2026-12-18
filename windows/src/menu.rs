@@ -279,15 +279,6 @@ fn populate(
         s.can_configure,
         Action::Run(Command::SetClipboardEnabled(!s.clipboard_enabled)),
     )?;
-    m.row(
-        root,
-        &tr("共享剪贴板文件", "Share Clipboard Files"),
-        s.clipboard_enabled && s.clipboard_files_enabled,
-        s.can_configure && s.clipboard_enabled,
-        Action::Run(Command::SetClipboardFilesEnabled(
-            !s.clipboard_files_enabled,
-        )),
-    )?;
     if s.clipboard_enabled {
         let status = match s.clipboard_status {
             ClipboardStatus::Off | ClipboardStatus::Waiting => {
@@ -303,7 +294,10 @@ fn populate(
         };
         m.label(root, &status)?;
     }
-    if s.clipboard_enabled && s.clipboard_files_enabled {
+    if s.clipboard_enabled
+        && s.clipboard_status == ClipboardStatus::Active
+        && s.clipboard_files_status != ClipboardFilesStatus::Ready
+    {
         let status = match s.clipboard_files_status {
             ClipboardFilesStatus::Off | ClipboardFilesStatus::Waiting => tr(
                 "剪贴板文件 · 等待对端",

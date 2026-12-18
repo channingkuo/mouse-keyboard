@@ -19,7 +19,6 @@ struct Snapshot {
   var name = "", role = "Unselected", language = "Chinese", status = "off"
   var detail: Detail?
   var clipboardEnabled = false
-  var clipboardFilesEnabled = false
   var clipboardFilesStatus: ClipboardFilesStatus = .off
   var clipboardStatus = ClipboardStatus.off
   var addresses = [String]()

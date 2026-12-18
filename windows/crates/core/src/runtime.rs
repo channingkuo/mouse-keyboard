@@ -42,7 +42,6 @@ pub enum Command {
     ToggleSharing,
     SaveLanguage(Language),
     SetClipboardEnabled(bool),
-    SetClipboardFilesEnabled(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +115,6 @@ pub struct Snapshot {
     pub layout: Layout,
     pub sharing_enabled: bool,
     pub clipboard_enabled: bool,
-    pub clipboard_files_enabled: bool,
     pub clipboard_files_status: ClipboardFilesStatus,
     pub clipboard_status: ClipboardStatus,
     pub sharing_state: SharingState,
@@ -218,8 +216,6 @@ impl Runtime {
                             let identity = Arc::new(identity);
                             let (clipboard_preference, clipboard_rx) =
                                 watch::channel((config.clipboard_enabled, 0));
-                            let (clipboard_files_preference, clipboard_files_rx) =
-                                watch::channel((config.clipboard_files_enabled, 0));
                             let sharing = platform
                                 .map(|platform| {
                                     Sharing::start(
@@ -228,7 +224,7 @@ impl Runtime {
                                         ip,
                                         focus_rx,
                                         clipboard,
-                                        (clipboard_rx, clipboard_files_rx),
+                                        (clipboard_rx.clone(), clipboard_rx),
                                     )
                                 })
                                 .transpose()?;
@@ -238,7 +234,7 @@ impl Runtime {
                                 identity,
                                 (ip, udp, quic),
                                 sharing,
-                                (clipboard_preference, clipboard_files_preference),
+                                clipboard_preference,
                             )?;
                             state.run(rx, shutdown, &shared, &wake).await
                         })
@@ -337,7 +333,6 @@ struct Worker {
     armed_until: Option<Instant>,
     sharing: Option<Sharing>,
     clipboard_preference: PreferenceSender,
-    clipboard_files_preference: PreferenceSender,
     sharing_enabled: bool,
     active_target: Option<(Peer, SocketAddrV4)>,
     pairing: Pairing,
@@ -351,7 +346,7 @@ impl Worker {
         identity: Arc<Identity>,
         ports: (Ipv4Addr, u16, u16),
         sharing: Option<Sharing>,
-        (clipboard_preference, clipboard_files_preference): (PreferenceSender, PreferenceSender),
+        clipboard_preference: PreferenceSender,
     ) -> Result<Self> {
         let (ip, mut discovery_port, mut port) = ports;
         let udp = bind_discovery(ip, discovery_port);
@@ -392,7 +387,6 @@ impl Worker {
             armed_until: None,
             sharing,
             clipboard_preference,
-            clipboard_files_preference,
             sharing_enabled: false,
             active_target: None,
             pairing: Pairing::Idle,
@@ -468,10 +462,7 @@ impl Worker {
             layout: self.config.layout,
             sharing_enabled: self.sharing_enabled,
             clipboard_enabled: self.config.clipboard_enabled,
-            clipboard_files_enabled: self.config.clipboard_files_enabled,
-            clipboard_files_status: if self.config.clipboard_enabled
-                && self.config.clipboard_files_enabled
-            {
+            clipboard_files_status: if self.config.clipboard_enabled {
                 if !matches!(report.state, SharingState::Connected { .. })
                     || report.clipboard_files == ClipboardFilesStatus::Off
                 {
@@ -868,17 +859,6 @@ impl Worker {
                     });
                 }
             }
-            Command::SetClipboardFilesEnabled(enabled) => {
-                if self.config.clipboard_files_enabled != enabled {
-                    let mut config = self.config.clone();
-                    config.clipboard_files_enabled = enabled;
-                    self.commit(config)?;
-                    self.clipboard_files_preference.send_modify(|preference| {
-                        preference.0 = enabled;
-                        preference.1 = preference.1.wrapping_add(1);
-                    });
-                }
-            }
             Command::SaveLanguage(language) => {
                 let mut config = self.config.clone();
                 config.language = language;
@@ -1077,7 +1057,6 @@ mod tests {
         let runtime = start(&dir);
         let initial = wait(&runtime, |snapshot| snapshot.ready);
         assert!(!initial.clipboard_enabled);
-        assert!(!initial.clipboard_files_enabled);
         assert_eq!(initial.clipboard_status, ClipboardStatus::Off);
         runtime
             .submit(Command::SetClipboardEnabled(true))
@@ -1089,19 +1068,15 @@ mod tests {
         assert!(enabled.clipboard_enabled);
         assert_eq!(enabled.sharing_enabled, initial.sharing_enabled);
         assert_eq!(enabled.port, initial.port);
-        runtime
-            .submit(Command::SetClipboardFilesEnabled(true))
-            .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        assert!(runtime.snapshot().clipboard_files_enabled);
+        assert_eq!(
+            enabled.clipboard_files_status,
+            ClipboardFilesStatus::Waiting
+        );
         drop(runtime);
 
         let runtime = start(&dir);
         let restored = wait(&runtime, |snapshot| snapshot.ready);
         assert!(restored.clipboard_enabled);
-        assert!(restored.clipboard_files_enabled);
         runtime
             .submit(Command::SetClipboardEnabled(false))
             .unwrap()
@@ -1110,7 +1085,6 @@ mod tests {
             .unwrap();
         let disabled = runtime.snapshot();
         assert!(!disabled.clipboard_enabled);
-        assert!(disabled.clipboard_files_enabled);
         assert_eq!(disabled.clipboard_files_status, ClipboardFilesStatus::Off);
     }
 
@@ -1125,7 +1099,7 @@ mod tests {
             Arc::new(identity),
             (Ipv4Addr::LOCALHOST, 0, 0),
             None,
-            (watch::channel((false, 0)).0, watch::channel((false, 0)).0),
+            watch::channel((false, 0)).0,
         )
         .unwrap();
         let address = worker.endpoint.as_ref().unwrap().local_addr().unwrap();

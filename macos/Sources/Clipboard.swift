@@ -158,13 +158,13 @@ final class ClipboardSync {
   var fileProgressChanged: ((Double?, (() -> Void)?) -> Void)?
 
   init(
-    session: Session, tunnel: InputTunnel, enabled: Bool, filesEnabled: Bool = false,
+    session: Session, tunnel: InputTunnel, enabled: Bool,
     pasteboard: NSPasteboard = .general
   ) {
     self.session = session
     self.tunnel = tunnel
     self.pasteboard = pasteboard
-    files = ClipboardFiles(session, tunnel, pasteboard, enabled: filesEnabled)
+    files = ClipboardFiles(session, tunnel, pasteboard, enabled: enabled)
     localOn = enabled
     for worker in [encoder, decoder] {
       worker.maxConcurrentOperationCount = 1
@@ -193,14 +193,8 @@ final class ClipboardSync {
     localOn = value
     if !value { reset() }
     if established { session.sendClipboard(.State(value)) }
-    reconcile()
-  }
-
-  func setFilesEnabled(_ value: Bool) {
-    let owned = files.ownsVersion(pasteboard.changeCount)
     files.setEnabled(value)
-    if !value { clearUnassignedFiles() }
-    if owned { baseline = pasteboard.changeCount }
+    reconcile()
   }
 
   func stop() {
