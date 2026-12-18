@@ -74,6 +74,8 @@ On an interactive Windows desktop, run `cargo run -p mouse-keyboard --release --
 
 Run `bash protocol/test.sh` on a Mac with Swift and Rust installed to test pairing and input messages between the Swift and Rust implementations using loopback connections and synthetic input. `bash protocol/test_legacy.sh`, `bash protocol/test_multistream.sh`, and `bash protocol/test_clipboard.sh` cover frozen v1 compatibility, same-connection multistream cancellation, and the production clipboard loopback. Real keyboard, pointer, and clipboard behavior still needs an interactive two-computer test.
 
+Pushes to `main` run the [build workflow](.github/workflows/build.yml), which executes the protocol and platform packaging checks without publishing a release.
+
 Prepare [version-specific release notes](.github/release-notes/README.md) for the version in the root `Cargo.toml`. Open a pull request from `main` into `release`. Contributor pull requests require approval from the repository owner. The repository owner can merge their own release pull requests using the ruleset's pull-request bypass. After merging, the [release workflow](.github/workflows/ci.yml) runs the platform and protocol checks and publishes the macOS Apple Silicon and Intel DMGs, the Windows x64 NSIS installer, and SHA-256 checksums.
 
 | Directory | Contents |
