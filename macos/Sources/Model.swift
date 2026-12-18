@@ -19,6 +19,10 @@ final class Model {
   private var pairListener, inputListener: NWListener?
   private var pairing: Pairing?
   private var session: Session?
+  private var clipboard: ClipboardSync?
+  private var outgoingTunnel: InputTunnel?
+  private var pendingTunnels = [ObjectIdentifier: InputTunnel]()
+  private let progress = ClipboardProgress()
   private let desktop = Desktop()
   private var clock: DispatchSourceTimer?
   private var focused = false
@@ -169,6 +173,12 @@ final class Model {
     next.name = profile.name
     next.role = profile.role
     next.language = profile.language ?? "Chinese"
+    next.clipboardEnabled = profile.clipboardEnabled ?? false
+    if !next.clipboardEnabled {
+      next.clipboardStatus = .off
+    } else if clipboard == nil {
+      next.clipboardStatus = session?.connected == true ? .unsupported : .unavailable
+    }
     next.layout = profile.layout ?? Layout()
     next.peers = profile.peers.map {
       Snapshot.Peer(id: $0.id, name: $0.name, role: $0.role, address: nil)
@@ -207,7 +217,9 @@ final class Model {
         )
       }
       if let session, session.size != Desktop.size { throw Failure("显示器已变化，请重新开启共享") }
-      if session == nil && inputListener == nil && now >= retry { try connect() }
+      if session == nil && outgoingTunnel == nil && inputListener == nil && now >= retry {
+        try connect()
+      }
     } catch {
       disable()
       state.status = "failed"
@@ -266,6 +278,10 @@ final class Model {
         next.peers.removeAll { $0.id == value }
         if next.layout?.target == value { next.layout?.target = nil }
         try commit(next)
+      case "clipboard":
+        next.clipboardEnabled = !(profile.clipboardEnabled ?? false)
+        try commit(next, restart: false)
+        clipboard?.setEnabled(next.clipboardEnabled ?? false)
       case "scan": scan()
       case "toggle":
         if state.enabled {
@@ -394,8 +410,11 @@ final class Model {
   private func disable() {
     state.enabled = false
     desktop.stop()
-    session?.stop()
-    session = nil
+    endSession()
+    outgoingTunnel?.stop()
+    outgoingTunnel = nil
+    for tunnel in pendingTunnels.values { tunnel.stop() }
+    pendingTunnels.removeAll()
     inputListener?.cancel()
     inputListener = nil
     state.status = "off"
@@ -410,7 +429,6 @@ final class Model {
       disable()
       return
     }
-    let params = Service.input.parameters(local, pin: peer.fingerprint)
     if controller {
       guard let c = seen[peer.id], c.expires > now, c.device.role == "Client", let port = c.input
       else {
@@ -418,12 +436,15 @@ final class Model {
         return
       }
       state.status = "starting"
+      let endpoint = NWEndpoint.hostPort(
+        host: .ipv4(IPv4Address(c.host)!), port: NWEndpoint.Port(rawValue: port)!)
       attach(
-        NWConnection(
-          host: .ipv4(IPv4Address(c.host)!), port: NWEndpoint.Port(rawValue: port)!, using: params),
-        peer)
+        NWConnection(to: endpoint, using: Service.input.parameters(local, pin: peer.fingerprint)),
+        peer, endpoint: endpoint)
     } else {
       let port = Ports(profile).input
+      let params = Service.input.parameters(
+        local, pin: peer.fingerprint, protocols: [Service.inputV2.rawValue, Service.input.rawValue])
       let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
       inputListener = l
       l.stateUpdateHandler = { [weak self, weak l] status in
@@ -438,34 +459,119 @@ final class Model {
           self.problem = self.state.portError(e, port: port, ports: self.state.ports)
         }
       }
-      l.newConnectionHandler = { [weak self, weak l] c in
-        acceptStream(c) { [weak self, weak l] stream in
-          guard let self, let l, self.inputListener === l, self.session == nil else {
-            stream.cancel()
+      l.newConnectionGroupHandler = { [weak self, weak l] group in
+        guard let self, let l, self.inputListener === l, self.pendingTunnels.count < 4 else {
+          group.cancel()
+          return
+        }
+        let tunnel = InputTunnel(group, dial: false)
+        let id = ObjectIdentifier(tunnel)
+        self.pendingTunnels[id] = tunnel
+        tunnel.control = { [weak self, weak tunnel] connection, service, prefix in
+          guard let self, let tunnel, self.pendingTunnels.removeValue(forKey: id) != nil else {
+            connection.cancel()
             return
           }
-          self.attach(stream, peer)
+          if let current = self.session {
+            guard current.service == .input, service == .inputV2 else {
+              tunnel.stop()
+              return
+            }
+            self.desktop.stop()
+            self.endSession()
+          }
+          self.attach(connection, peer, service: service, prefix: prefix, tunnel: tunnel)
         }
+        tunnel.failed = { [weak self] _ in self?.pendingTunnels.removeValue(forKey: id)?.stop() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+          self?.pendingTunnels.removeValue(forKey: id)?.stop()
+        }
+        tunnel.start()
       }
       l.start(queue: .main)
     }
   }
-  private func attach(_ connection: NWConnection, _ peer: Peer) {
+  private func endSession() {
+    clipboard?.stop()
+    clipboard = nil
+    session?.stop()
+    session = nil
+    state.clipboardStatus = state.clipboardEnabled ? .unavailable : .off
+  }
+
+  private func upgrade(_ endpoint: NWEndpoint, peer: Peer) {
+    guard let local, state.enabled else { return }
+    endSession()
+    let params = Service.inputV2.parameters(local, pin: peer.fingerprint)
+    let tunnel = InputTunnel(
+      NWConnectionGroup(with: NWMultiplexGroup(to: endpoint), using: params), dial: true)
+    outgoingTunnel = tunnel
+    tunnel.control = { [weak self, weak tunnel] c, service, prefix in
+      guard let self, let tunnel, self.outgoingTunnel === tunnel else {
+        c.cancel()
+        return
+      }
+      self.outgoingTunnel = nil
+      self.attach(c, peer, service: service, prefix: prefix, tunnel: tunnel)
+    }
+    let fail: (Error) -> Void = { [weak self, weak tunnel] error in
+      guard let self, let tunnel, self.outgoingTunnel === tunnel else { return }
+      self.outgoingTunnel = nil
+      tunnel.stop()
+      self.retry = self.now + 2
+      self.state.status = "failed"
+      self.state.detail = .error(error.localizedDescription)
+    }
+    tunnel.failed = fail
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { fail(Failure("Input tunnel timed out")) }
+    tunnel.start()
+  }
+
+  private func attach(
+    _ connection: NWConnection, _ peer: Peer, endpoint: NWEndpoint? = nil,
+    service: Service = .input, prefix: Data? = nil, tunnel: InputTunnel? = nil
+  ) {
     let s = Session(
       connection, controller: controller, id: deviceID, peer: peer.id, size: Desktop.size,
-      focused: focused)
+      focused: focused, advertisesInputV2: !controller && service == .input,
+      service: service, adopted: prefix, tunnel: tunnel)
     session = s
+    tunnel?.failed = { [weak s] error in s?.fail(error) }
+    if let endpoint {
+      s.upgradesInput = { [weak self, weak s] in
+        guard let self, let s, self.session === s else { return }
+        self.upgrade(endpoint, peer: peer)
+      }
+    }
+    if service == .inputV2, let tunnel {
+      let sync = ClipboardSync(session: s, tunnel: tunnel, enabled: state.clipboardEnabled)
+      clipboard = sync
+      sync.statusChanged = { [weak self] status in
+        guard let self, self.state.clipboardStatus != status else { return }
+        self.state.clipboardStatus = status
+      }
+      sync.issue = { [weak self] description in self?.problem = description }
+      sync.progressChanged = { [weak self] fraction, cancel in
+        guard let self else { return }
+        DispatchQueue.main.async {
+          self.progress.update(fraction, cancel: cancel, snapshot: self.state)
+        }
+      }
+    }
     s.changed = { [weak self, weak s] in
       guard let self, let s, self.session === s else { return }
       try self.desktop.configure(s, layout: self.state.layout)
       self.state.status = s.active ? "connected" : "paused"
       self.state.detail = .peer(peer.name)
+      if self.state.clipboardEnabled && s.service == .input {
+        self.state.clipboardStatus = .unsupported
+      }
     }
     s.inject = { [weak self] event in try self?.desktop.apply(event) }
     s.failed = { [weak self, weak s] error in
       guard let self, let s, self.session === s else { return }
       self.desktop.stop()
-      self.session = nil
+      self.endSession()
       self.retry = self.now + 2
       self.state.status = self.controller ? "failed" : "listening"
       self.state.detail = .error(error.localizedDescription)

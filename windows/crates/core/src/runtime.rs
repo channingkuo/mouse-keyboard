@@ -15,6 +15,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    clipboard::{ClipboardPlatform, ClipboardStatus},
     discovery::{self, local_ip, Candidate, Device, Packet, Seen},
     input::{Alignment, Edge, InputPlatform, Layout, Screen},
     pairing::{self, Invitation, Target},
@@ -40,6 +41,7 @@ pub enum Command {
     Remove(Uuid),
     ToggleSharing,
     SaveLanguage(Language),
+    SetClipboardEnabled(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +114,8 @@ pub struct Snapshot {
     pub pairing: Pairing,
     pub layout: Layout,
     pub sharing_enabled: bool,
+    pub clipboard_enabled: bool,
+    pub clipboard_status: ClipboardStatus,
     pub sharing_state: SharingState,
     pub screen: Option<Screen>,
     pub error: Option<String>,
@@ -131,7 +135,7 @@ impl Runtime {
     pub fn start(wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
         let path =
             directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("mouse-keyboard"));
-        Self::spawn(path, Ipv4Addr::UNSPECIFIED, None, None, wake)
+        Self::spawn(path, Ipv4Addr::UNSPECIFIED, None, None, None, wake)
     }
 
     pub fn start_with_input(
@@ -140,7 +144,31 @@ impl Runtime {
     ) -> std::io::Result<Self> {
         let path =
             directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("mouse-keyboard"));
-        Self::spawn(path, Ipv4Addr::UNSPECIFIED, None, Some(platform), wake)
+        Self::spawn(
+            path,
+            Ipv4Addr::UNSPECIFIED,
+            None,
+            Some(platform),
+            None,
+            wake,
+        )
+    }
+
+    pub fn start_with_clipboard(
+        platform: Arc<dyn InputPlatform>,
+        clipboard: Arc<dyn ClipboardPlatform>,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let path =
+            directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("mouse-keyboard"));
+        Self::spawn(
+            path,
+            Ipv4Addr::UNSPECIFIED,
+            None,
+            Some(platform),
+            Some(clipboard),
+            wake,
+        )
     }
 
     pub fn set_configuration_focused(&self, focused: bool) {
@@ -159,6 +187,7 @@ impl Runtime {
         ip: Ipv4Addr,
         ports: Option<(u16, u16)>,
         platform: Option<Arc<dyn InputPlatform>>,
+        clipboard: Option<Arc<dyn ClipboardPlatform>>,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
         let (commands, rx) = mpsc::channel(16);
@@ -184,13 +213,28 @@ impl Runtime {
                         .build()?
                         .block_on(async {
                             let identity = Arc::new(identity);
+                            let (clipboard_preference, clipboard_rx) =
+                                watch::channel((config.clipboard_enabled, 0));
                             let sharing = platform
                                 .map(|platform| {
-                                    Sharing::start(platform, identity.clone(), ip, focus_rx)
+                                    Sharing::start(
+                                        platform,
+                                        identity.clone(),
+                                        ip,
+                                        focus_rx,
+                                        clipboard,
+                                        clipboard_rx,
+                                    )
                                 })
                                 .transpose()?;
-                            let mut state =
-                                Worker::new(store, config, identity, (ip, udp, quic), sharing)?;
+                            let mut state = Worker::new(
+                                store,
+                                config,
+                                identity,
+                                (ip, udp, quic),
+                                sharing,
+                                clipboard_preference,
+                            )?;
                             state.run(rx, shutdown, &shared, &wake).await
                         })
                 })();
@@ -287,6 +331,7 @@ struct Worker {
     token: u64,
     armed_until: Option<Instant>,
     sharing: Option<Sharing>,
+    clipboard_preference: watch::Sender<(bool, u64)>,
     sharing_enabled: bool,
     active_target: Option<(Peer, SocketAddrV4)>,
     pairing: Pairing,
@@ -300,6 +345,7 @@ impl Worker {
         identity: Arc<Identity>,
         ports: (Ipv4Addr, u16, u16),
         sharing: Option<Sharing>,
+        clipboard_preference: watch::Sender<(bool, u64)>,
     ) -> Result<Self> {
         let (ip, mut discovery_port, mut port) = ports;
         let udp = bind_discovery(ip, discovery_port);
@@ -339,6 +385,7 @@ impl Worker {
             token: 0,
             armed_until: None,
             sharing,
+            clipboard_preference,
             sharing_enabled: false,
             active_target: None,
             pairing: Pairing::Idle,
@@ -413,6 +460,12 @@ impl Worker {
             pairing: self.pairing.clone(),
             layout: self.config.layout,
             sharing_enabled: self.sharing_enabled,
+            clipboard_enabled: self.config.clipboard_enabled,
+            clipboard_status: if self.config.clipboard_enabled {
+                report.clipboard
+            } else {
+                ClipboardStatus::Off
+            },
             sharing_state: report.state,
             screen: report.screen,
             error: self.error.clone(),
@@ -783,6 +836,17 @@ impl Worker {
                 self.commit(config)?;
                 self.sharing_enabled = enabled && self.selected_peer().is_some();
             }
+            Command::SetClipboardEnabled(enabled) => {
+                if self.config.clipboard_enabled != enabled {
+                    let mut config = self.config.clone();
+                    config.clipboard_enabled = enabled;
+                    self.commit(config)?;
+                    self.clipboard_preference.send_modify(|preference| {
+                        preference.0 = enabled;
+                        preference.1 = preference.1.wrapping_add(1);
+                    });
+                }
+            }
             Command::SaveLanguage(language) => {
                 let mut config = self.config.clone();
                 config.language = language;
@@ -936,6 +1000,7 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             Some((0, 0)),
             None,
+            None,
             || {},
         )
         .unwrap()
@@ -974,6 +1039,36 @@ mod tests {
         (token, code)
     }
 
+    #[test]
+    fn clipboard_preference_command_updates_snapshot_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(&dir);
+        let initial = wait(&runtime, |snapshot| snapshot.ready);
+        assert!(!initial.clipboard_enabled);
+        assert_eq!(initial.clipboard_status, ClipboardStatus::Off);
+        runtime
+            .submit(Command::SetClipboardEnabled(true))
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let enabled = runtime.snapshot();
+        assert!(enabled.clipboard_enabled);
+        assert_eq!(enabled.sharing_enabled, initial.sharing_enabled);
+        assert_eq!(enabled.port, initial.port);
+        drop(runtime);
+
+        let runtime = start(&dir);
+        assert!(wait(&runtime, |snapshot| snapshot.ready).clipboard_enabled);
+        runtime
+            .submit(Command::SetClipboardEnabled(false))
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(!runtime.snapshot().clipboard_enabled);
+    }
+
     #[tokio::test]
     async fn cancelling_pairing_keeps_the_os_assigned_port_reserved() {
         let dir = tempfile::tempdir().unwrap();
@@ -985,6 +1080,7 @@ mod tests {
             Arc::new(identity),
             (Ipv4Addr::LOCALHOST, 0, 0),
             None,
+            watch::channel((false, 0)).0,
         )
         .unwrap();
         let address = worker.endpoint.as_ref().unwrap().local_addr().unwrap();
@@ -1125,6 +1221,7 @@ mod tests {
                 Ipv4Addr::LOCALHOST,
                 Some((0, 0)),
                 Some(fake),
+                None,
                 || {},
             )
             .unwrap()

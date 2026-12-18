@@ -6,6 +6,7 @@ use crate::{
     error_preview, permissions,
 };
 use mouse_keyboard_core::{
+    clipboard::ClipboardStatus,
     input::{Alignment, Edge},
     Command, Language, Pairing, Role, SharingState, Snapshot,
 };
@@ -271,6 +272,28 @@ fn populate(
         s.ready && s.role != Role::Unselected,
         Action::Run(Command::ToggleSharing),
     )?;
+    m.row(
+        root,
+        &tr("共享剪贴板", "Share Clipboard"),
+        s.clipboard_enabled,
+        s.can_configure,
+        Action::Run(Command::SetClipboardEnabled(!s.clipboard_enabled)),
+    )?;
+    if s.clipboard_enabled {
+        let status = match s.clipboard_status {
+            ClipboardStatus::Off | ClipboardStatus::Waiting => {
+                tr("剪贴板 · 等待双方开启", "Clipboard · waiting for peer")
+            }
+            ClipboardStatus::Unsupported => {
+                tr("剪贴板 · 对端版本不支持", "Clipboard · peer unsupported")
+            }
+            ClipboardStatus::Active => {
+                tr("剪贴板 · 自动同步新复制", "Clipboard · syncing new copies")
+            }
+            ClipboardStatus::Failed => tr("剪贴板 · 同步失败", "Clipboard · sync failed"),
+        };
+        m.label(root, &status)?;
+    }
     m.choice(
         root,
         &tr("本机角色", "Role"),

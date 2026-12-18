@@ -12,13 +12,20 @@ func localIP(_ address: String) -> Bool {
 enum Service: String {
   case pairing = "mouse-keyboard/pair/1"
   case input = "mouse-keyboard/input/1"
+  case inputV2 = "mouse-keyboard/input/2"
 
   func parameters(
     _ local: sec_identity_t, pin: [UInt8]? = nil, protocols: [String]? = nil
   ) -> NWParameters {
     let options = NWProtocolQUIC.Options(alpn: protocols ?? [rawValue])
-    options.initialMaxStreamsBidirectional = 1
-    options.initialMaxStreamsUnidirectional = 0
+    let multiplexed = self == .inputV2 || protocols?.contains(Service.inputV2.rawValue) == true
+    options.initialMaxStreamsBidirectional = multiplexed ? 4 : 1
+    options.initialMaxStreamsUnidirectional = multiplexed ? 4 : 0
+    if multiplexed {
+      options.initialMaxData = 512 * 1024
+      options.initialMaxStreamDataBidirectionalLocal = 128 * 1024
+      options.initialMaxStreamDataBidirectionalRemote = 128 * 1024
+    }
     options.idleTimeout = self == .pairing ? 60000 : 5000
     let tls = options.securityProtocolOptions
     sec_protocol_options_set_tls_server_name(tls, "mouse-keyboard.local")
@@ -69,22 +76,27 @@ final class Stream {
   private var stopped = false
 
   init(_ connection: NWConnection) { self.connection = connection }
-  func start(_ service: Service) {
+  private func begin(_ service: Service, prefix: Data?) throws {
+    guard case .hostPort(.ipv4(let ip), _) = connection.endpoint,
+      localIP(ip.debugDescription.components(separatedBy: "%")[0]),
+      let meta = connection.metadata(definition: NWProtocolQUIC.definition)
+        as? NWProtocolQUIC.Metadata,
+      meta.negotiatedALPN == service.rawValue
+    else { throw Failure("QUIC 协议或地址错误") }
+    try ready?(meta.securityProtocolMetadata)
+    if let prefix { try consume(prefix) }
+    read()
+  }
+  func start(_ service: Service, adopted: Data? = nil) {
+    if let adopted {
+      do { try begin(service, prefix: adopted) } catch { end(error) }
+      return
+    }
     let handle: (NWConnection.State) -> Void = { [weak self] state in
       guard let self, !self.stopped else { return }
       switch state {
       case .ready:
-        do {
-          guard case .hostPort(.ipv4(let ip), _) = self.connection.endpoint,
-            localIP(ip.debugDescription.components(separatedBy: "%")[0]),
-            let meta = self.connection.metadata(definition: NWProtocolQUIC.definition)
-              as? NWProtocolQUIC.Metadata,
-            let alpn = sec_protocol_metadata_get_negotiated_protocol(meta.securityProtocolMetadata),
-            String(cString: alpn) == service.rawValue
-          else { throw Failure("QUIC 协议或地址错误") }
-          try self.ready?(meta.securityProtocolMetadata)
-          self.read()
-        } catch { self.end(error) }
+        do { try self.begin(service, prefix: nil) } catch { self.end(error) }
       case .failed(let e), .waiting(let e): self.end(e)
       case .cancelled: self.end(Failure("连接取消"))
       default: break
@@ -92,6 +104,24 @@ final class Stream {
     }
     connection.stateUpdateHandler = handle
     if case .ready = connection.state { handle(.ready) } else { connection.start(queue: .main) }
+  }
+  func finish(_ completion: @escaping () -> Void) {
+    stopped = true
+    var completed = false
+    func complete() {
+      guard !completed else { return }
+      completed = true
+      completion()
+    }
+    let fallback = DispatchWorkItem(block: complete)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: fallback)
+    connection.send(
+      content: nil, contentContext: .finalMessage, isComplete: true,
+      completion: .contentProcessed { _ in
+        guard !fallback.isCancelled else { return }
+        fallback.cancel()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80), execute: complete)
+      })
   }
   func cancel() {
     stopped = true
@@ -174,4 +204,110 @@ func acceptStream(_ connection: NWConnection, _ accept: @escaping (NWConnection)
     }
   }
   connection.start(queue: .main)
+}
+
+// In a QUIC group the first application stream need not have stream ID zero.
+final class InputTunnel {
+  let group: NWConnectionGroup
+  let dial: Bool
+  var control: ((NWConnection, Service, Data?) -> Void)?
+  var dataStream: ((NWConnection) -> Void)?
+  var failed: ((Error) -> Void)?
+  private var controlSeen = false
+  private var pending: [ObjectIdentifier: NWConnection] = [:]
+  private var closed = false
+
+  init(_ group: NWConnectionGroup, dial: Bool) {
+    self.group = group
+    self.dial = dial
+  }
+
+  func start() {
+    group.newConnectionHandler = { [weak self] connection in
+      guard let self, !self.closed, self.pending.count < 6 else {
+        connection.cancel()
+        return
+      }
+      let id = ObjectIdentifier(connection)
+      self.pending[id] = connection
+      connection.start(queue: .main)
+      let timeout = DispatchWorkItem { [weak self] in
+        guard let self, let pending = self.pending.removeValue(forKey: id) else { return }
+        self.retire(pending, credit: true)
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: timeout)
+      connection.receive(minimumIncompleteLength: 1, maximumLength: 1) {
+        [weak self] bytes, _, _, error in
+        timeout.cancel()
+        guard let self, self.pending.removeValue(forKey: id) != nil else { return }
+        guard !self.closed, error == nil, let first = bytes?.first,
+          case .hostPort(.ipv4(let ip), _) = connection.endpoint,
+          localIP(ip.debugDescription.components(separatedBy: "%")[0]),
+          let meta = connection.metadata(definition: NWProtocolQUIC.definition)
+            as? NWProtocolQUIC.Metadata,
+          let alpn = meta.negotiatedALPN, let service = Service(rawValue: alpn)
+        else {
+          self.retire(connection, credit: true)
+          return
+        }
+        if !self.dial && !self.controlSeen
+          && ((service == .input && meta.streamIdentifier == 0)
+            || (service == .inputV2 && first == 0x49))
+        {
+          self.controlSeen = true
+          self.control?(connection, service, service == .input ? bytes : Data())
+        } else if service == .inputV2 && self.controlSeen && first == 0x44,
+          let dataStream = self.dataStream
+        {
+          dataStream(connection)
+        } else {
+          self.retire(connection, credit: service == .inputV2)
+        }
+      }
+    }
+    group.stateUpdateHandler = { [weak self] status in
+      guard let self, !self.closed else { return }
+      switch status {
+      case .ready:
+        if self.dial && !self.controlSeen {
+          guard let stream = NWConnection(from: self.group) else {
+            self.failed?(Failure("Unable to open input stream"))
+            return
+          }
+          self.controlSeen = true
+          self.control?(stream, .inputV2, nil)
+        }
+      case .failed(let error): self.failed?(error)
+      case .cancelled: self.failed?(Failure("Input tunnel closed"))
+      default: break
+      }
+    }
+    group.start(queue: .main)
+  }
+
+  func openData() -> NWConnection? {
+    guard !closed, controlSeen else { return nil }
+    return NWConnection(from: group)
+  }
+
+  func retire(_ connection: NWConnection, credit: Bool, cancel: Bool = true) {
+    if let metadata = connection.metadata(definition: NWProtocolQUIC.definition)
+      as? NWProtocolQUIC.Metadata
+    {
+      let peerInitiator: UInt64 = dial ? 1 : 0
+      if credit && metadata.streamIdentifier & 1 == peerInitiator {
+        metadata.localMaxStreamsBidirectional += 1
+      }
+      if cancel { metadata.streamApplicationErrorCode = 0x32 }
+    }
+    connection.cancel()
+  }
+
+  func stop() {
+    guard !closed else { return }
+    closed = true
+    for stream in pending.values { stream.cancel() }
+    pending.removeAll()
+    group.cancel()
+  }
 }

@@ -18,6 +18,8 @@ struct Snapshot {
   var ready = false, enabled = false
   var name = "", role = "Unselected", language = "Chinese", status = "off"
   var detail: Detail?
+  var clipboardEnabled = false
+  var clipboardStatus = ClipboardStatus.off
   var addresses = [String]()
   var peers = [Peer](), candidates = [Peer]()
   var pairing = PairState()
@@ -138,9 +140,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 @main
 struct Entry {
   @MainActor static func main() throws {
-    if CommandLine.arguments.contains("--self-test") {
+    let args = CommandLine.arguments
+    if args.dropFirst().first == "--clipboard-interop" {
+      try ClipboardInterop.start(Array(args.dropFirst(2)))
+      dispatchMain()
+    }
+    if args.contains("--self-test") {
       try selfTest()
       try checkPortSettings()
+      try checkClipboard()
       print("Native Swift checks OK")
       return
     }

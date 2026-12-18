@@ -160,6 +160,7 @@ async fn exercise(dial: bool) {
                 open: true,
                 epoch: 7,
             },
+            input_v2: None,
         })
         .unwrap();
         if offer_v2 {
@@ -210,4 +211,178 @@ async fn exercise(dial: bool) {
     }
     assert_eq!(lines.recv().await.unwrap(), "input");
     assert!(child.wait().unwrap().success());
+}
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires the production Swift clipboard fixture"]
+async fn native_clipboard_interop() {
+    let fixture = std::env::var("SWIFT_CLIPBOARD_FIXTURE").unwrap();
+    for swift_dials in [true, false] {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            exercise_clipboard(&fixture, swift_dials),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("clipboard interop timed out (Swift dials: {swift_dials})"));
+    }
+}
+
+async fn exercise_clipboard(fixture: &str, swift_dials: bool) {
+    use super::{Desired, Focus, Sharing};
+    use crate::{
+        clipboard::{tests::Board, ClipboardItem, ClipboardPlatform, ClipboardStatus},
+        store::fingerprint,
+        test_input::FakeInput,
+        Peer,
+    };
+    use std::sync::Arc;
+    use tokio::{sync::watch, time::sleep};
+
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 144, 12, 216, 210, 0,
+        0, 3, 65, 1, 158, 161, 153, 29, 148, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    const FROM_RUST: &str = "Rust 文本\nclipboard";
+    const FROM_SWIFT: &str = "Swift 文本\nclipboard";
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let rust = Arc::new(Identity::generate().unwrap());
+    let swift = Identity::generate().unwrap();
+    let peer = Peer {
+        id: swift.id,
+        name: "Swift clipboard fixture".into(),
+        role: if swift_dials {
+            Role::Server
+        } else {
+            Role::Client
+        },
+        fingerprint: fingerprint(&swift.cert()),
+    };
+    let board = Arc::new(Board::default());
+    board.copy("before enable");
+    let (enabled, settings) = watch::channel((false, 0));
+    let (_focus, focus) = watch::channel(Focus::default());
+    let service = Sharing::start(
+        Arc::new(FakeInput::default()),
+        rust.clone(),
+        Ipv4Addr::LOCALHOST,
+        focus,
+        Some(board.clone()),
+        settings,
+    )
+    .unwrap();
+
+    let port = if swift_dials {
+        service.update(Desired {
+            enabled: true,
+            role: Role::Client,
+            controller: Some(peer.clone()),
+            ..Desired::default()
+        });
+        loop {
+            if let Some(port) = service.report().port {
+                break port;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    } else {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let pin: String = fingerprint(&rust.cert())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut child = ChildGuard(
+        Command::new(fixture)
+            .args([
+                "--clipboard-interop",
+                if swift_dials { "dial" } else { "listen" },
+                &port.to_string(),
+                &rust.id.to_string(),
+                &pin,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    serde_json::to_writer(child.0.stdin.take().unwrap(), &swift).unwrap();
+    let (tx, mut events) = mpsc::channel(8);
+    let stdout = child.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    if !swift_dials {
+        assert_eq!(events.recv().await.as_deref(), Some("ready"));
+        service.update(Desired {
+            enabled: true,
+            role: Role::Server,
+            target: Some((peer, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))),
+            ..Desired::default()
+        });
+    }
+    enabled.send_replace((true, 1));
+    let mut prior = None;
+    while service.report().clipboard != ClipboardStatus::Active {
+        let state = service.report().state;
+        if prior.as_ref() != Some(&state) {
+            eprintln!("Rust clipboard fixture: {state:?}");
+            prior = Some(state);
+        }
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "Swift clipboard fixture exited before enabling: {:?}",
+            service.report().state
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    eprintln!("Rust clipboard fixture: active (Swift dials: {swift_dials})");
+    assert_eq!(board.text(), "before enable");
+    board.copy_item(ClipboardItem {
+        text: FROM_RUST.as_bytes().to_vec(),
+        png: PNG.to_vec(),
+    });
+    loop {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "Swift clipboard fixture exited before replying: {:?}",
+            service.report().state
+        );
+        let revision = board.version().unwrap();
+        if let Some(item) = board.read(revision).unwrap() {
+            if item.text == FROM_SWIFT.as_bytes() {
+                assert!(crate::clipboard::valid_png_header(&item.png));
+                break;
+            }
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    eprintln!("Rust clipboard fixture: received Swift payload");
+    service.stop().await.unwrap();
+    while let Some(event) = events.recv().await {
+        if event == "passed" {
+            assert!(child.0.wait().unwrap().success());
+            eprintln!("Production Swift/Rust clipboard passed (Swift dials: {swift_dials})");
+            return;
+        }
+    }
+    panic!("Swift clipboard fixture did not complete teardown");
 }
