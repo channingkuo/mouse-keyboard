@@ -30,7 +30,10 @@ use crate::{
     Result,
 };
 
-const ALPN: &[u8] = b"mouse-keyboard/input/1";
+pub(crate) const INPUT_V1: &[u8] = b"mouse-keyboard/input/1";
+pub(crate) const INPUT_V2: &[u8] = b"mouse-keyboard/input/2";
+const CONTROL_MARKER: u8 = 0x49;
+type PendingStreams = tokio::task::JoinSet<Option<(SendStream, RecvStream)>>;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const FRAME_LIMIT: usize = 1024;
@@ -39,7 +42,9 @@ const BUFFER_LIMIT: u32 = 16 * 1024;
 pub(crate) struct Channel {
     pub send: SendStream,
     pub recv: RecvStream,
-    _connection: Connection,
+    pub(crate) connection: Connection,
+    pub(crate) v2: bool,
+    _unclassified: Option<PendingStreams>,
     _endpoint: Endpoint,
 }
 
@@ -47,6 +52,15 @@ pub(crate) fn listen(
     identity: &Identity,
     addr: SocketAddrV4,
     controller_pin: [u8; 32],
+) -> Result<Endpoint> {
+    listen_with_protocols(identity, addr, controller_pin, &[INPUT_V1])
+}
+
+pub(crate) fn listen_with_protocols(
+    identity: &Identity,
+    addr: SocketAddrV4,
+    controller_pin: [u8; 32],
+    protocols: &[&[u8]],
 ) -> Result<Endpoint> {
     let provider = Arc::new(default_provider());
     let verifier = PinnedPeer {
@@ -57,12 +71,16 @@ pub(crate) fn listen(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(vec![identity.cert()], identity.key())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     tls.send_tls13_tickets = 0;
     tls.session_storage = Arc::new(NoServerSessionStorage {});
 
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(transport(1));
+    config.transport_config(if protocols.contains(&INPUT_V2) {
+        transport_v2()
+    } else {
+        transport(1)
+    });
     config.migration(false);
     Ok(Endpoint::server(config, addr.into())?)
 }
@@ -78,11 +96,19 @@ pub(crate) async fn accept(endpoint: &Endpoint) -> Result<Channel> {
         if !lan_address(connection.remote_address()) {
             return Err("输入共享仅接受局域网 IPv4 地址。".into());
         }
-        let (send, recv) = connection.accept_bi().await?;
+        let v2 = negotiated_protocol(&connection).as_deref() == Some(INPUT_V2);
+        let mut unclassified = v2.then(tokio::task::JoinSet::new);
+        let (send, recv) = if let Some(streams) = &mut unclassified {
+            accept_control(&connection, streams).await?
+        } else {
+            connection.accept_bi().await?
+        };
         Ok(Channel {
             send,
             recv,
-            _connection: connection,
+            connection,
+            v2,
+            _unclassified: unclassified,
             _endpoint: endpoint.clone(),
         })
     })
@@ -95,6 +121,16 @@ pub(crate) async fn dial(
     bind: SocketAddrV4,
     address: SocketAddrV4,
     receiver_pin: [u8; 32],
+) -> Result<Channel> {
+    dial_with_protocols(identity, bind, address, receiver_pin, &[INPUT_V1]).await
+}
+
+pub(crate) async fn dial_with_protocols(
+    identity: &Identity,
+    bind: SocketAddrV4,
+    address: SocketAddrV4,
+    receiver_pin: [u8; 32],
+    protocols: &[&[u8]],
 ) -> Result<Channel> {
     if !local_ip(*address.ip()) {
         return Err("输入共享仅允许连接局域网 IPv4 地址。".into());
@@ -109,26 +145,90 @@ pub(crate) async fn dial(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(vec![identity.cert()], identity.key())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     tls.resumption = rustls::client::Resumption::disabled();
 
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport(0));
+    config.transport_config(if protocols.contains(&INPUT_V2) {
+        transport_v2()
+    } else {
+        transport(0)
+    });
     let endpoint = Endpoint::client(bind.into())?;
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let connection = endpoint
             .connect_with(config, address.into(), SERVER_NAME)?
             .await?;
-        let (send, recv) = connection.open_bi().await?;
+        let v2 = negotiated_protocol(&connection).as_deref() == Some(INPUT_V2);
+        let (mut send, recv) = connection.open_bi().await?;
+        if v2 {
+            send.set_priority(8)?;
+            send.write_all(&[CONTROL_MARKER]).await?;
+        }
         Ok(Channel {
             send,
             recv,
-            _connection: connection,
+            connection,
+            v2,
+            _unclassified: None,
             _endpoint: endpoint,
         })
     })
     .await
     .map_err(|_| "建立输入连接超时。")?
+}
+
+fn negotiated_protocol(connection: &Connection) -> Option<Vec<u8>> {
+    connection
+        .handshake_data()?
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()?
+        .protocol
+}
+
+#[cfg(test)]
+impl Channel {
+    pub(crate) fn negotiated_protocol(&self) -> Option<Vec<u8>> {
+        negotiated_protocol(&self.connection)
+    }
+}
+
+async fn accept_control(
+    connection: &Connection,
+    streams: &mut PendingStreams,
+) -> Result<(SendStream, RecvStream)> {
+    // A Swift QUIC group can reserve a lower stream ID without writing to it.
+    loop {
+        tokio::select! {
+            stream = connection.accept_bi(), if streams.len() < 4 => {
+                let (send, mut recv) = stream?;
+                streams.spawn(async move {
+                    let mut marker = [0];
+                    recv.read_exact(&mut marker).await.ok()?;
+                    (marker[0] == CONTROL_MARKER).then_some((send, recv))
+                });
+            }
+            stream = streams.join_next(), if !streams.is_empty() => {
+                if let Some((send, recv)) = stream.ok_or("输入控制流已结束。")?? {
+                    send.set_priority(8)?;
+                    return Ok((send, recv));
+                }
+            }
+        }
+    }
+}
+
+fn transport_v2() -> Arc<TransportConfig> {
+    let mut config = TransportConfig::default();
+    config
+        .max_concurrent_bidi_streams(4_u8.into())
+        .max_concurrent_uni_streams(4_u8.into())
+        .datagram_receive_buffer_size(None)
+        .max_idle_timeout(Some(VarInt::from_u32(5000).into()))
+        .stream_receive_window((256_u32 * 1024).into())
+        .receive_window((2_u32 * 1024 * 1024).into())
+        .send_window(2 * 1024 * 1024);
+    Arc::new(config)
 }
 
 fn lan_address(addr: SocketAddr) -> bool {
@@ -288,6 +388,10 @@ mod tests {
                 let mut client = dial(&controller, LOCAL, address, receiver_pin)
                     .await
                     .unwrap();
+                assert_eq!(
+                    client.negotiated_protocol().as_deref(),
+                    Some(super::INPUT_V1)
+                );
                 let full_frame = "x".repeat(1022);
                 assert!(write(&mut client.send, &"x".repeat(1023)).await.is_err());
                 write(&mut client.send, &full_frame).await.unwrap();
@@ -368,3 +472,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../protocol/multistream.rs"]
+mod multistream;

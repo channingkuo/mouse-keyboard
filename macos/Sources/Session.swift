@@ -48,6 +48,57 @@ struct Welcome: Codable {
   let id: String
   let size: Size
   let gate: Gate
+  var inputV2: Bool? = nil
+}
+
+struct ClipboardOffer: Codable {
+  let generation, sequence: UInt64
+}
+struct ClipboardAssignment: Codable, Equatable {
+  let generation, sequence, version: UInt64
+  let controller: Bool
+}
+struct ClipboardCancellation: Codable {
+  let generation, version: UInt64
+}
+
+// Rust serde uses externally tagged newtype variants.
+enum ClipboardControl: Codable {
+  case State(Bool)
+  case Begin(UInt64)
+  case Ready(UInt64)
+  case Offer(ClipboardOffer)
+  case Assign(ClipboardAssignment)
+  case Cancel(ClipboardCancellation)
+
+  private enum Key: String, CodingKey { case State, Begin, Ready, Offer, Assign, Cancel }
+
+  init(from decoder: Decoder) throws {
+    let box = try decoder.container(keyedBy: Key.self)
+    guard box.allKeys.count == 1, let key = box.allKeys.first else {
+      throw Failure("Invalid clipboard control")
+    }
+    switch key {
+    case .State: self = .State(try box.decode(Bool.self, forKey: key))
+    case .Begin: self = .Begin(try box.decode(UInt64.self, forKey: key))
+    case .Ready: self = .Ready(try box.decode(UInt64.self, forKey: key))
+    case .Offer: self = .Offer(try box.decode(ClipboardOffer.self, forKey: key))
+    case .Assign: self = .Assign(try box.decode(ClipboardAssignment.self, forKey: key))
+    case .Cancel: self = .Cancel(try box.decode(ClipboardCancellation.self, forKey: key))
+    }
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var box = encoder.container(keyedBy: Key.self)
+    switch self {
+    case .State(let value): try box.encode(value, forKey: .State)
+    case .Begin(let value): try box.encode(value, forKey: .Begin)
+    case .Ready(let value): try box.encode(value, forKey: .Ready)
+    case .Offer(let value): try box.encode(value, forKey: .Offer)
+    case .Assign(let value): try box.encode(value, forKey: .Assign)
+    case .Cancel(let value): try box.encode(value, forKey: .Cancel)
+    }
+  }
 }
 
 final class Session {
@@ -56,9 +107,17 @@ final class Session {
   let id: String
   let peer: String
   let size: Size
+  private let advertisesInputV2: Bool
+  let service: Service
+  private let adopted: Data?
+  let tunnel: InputTunnel?
+  var upgradesInput: (() -> Void)?
+  var clipboardReady: (() -> Void)?
+  var clipboardControl: ((ClipboardControl) -> Void)?
   private(set) var remote: Size?
   private(set) var gate = Gate(open: false, epoch: 0)
   private(set) var connected = false
+  private var stopped = false
   private var focused: Bool
   private var last = ProcessInfo.processInfo.systemUptime
   var active: Bool { connected && !focused && gate.open }
@@ -70,7 +129,8 @@ final class Session {
 
   init(
     _ connection: NWConnection, controller: Bool, id: String, peer: String, size: Size,
-    focused: Bool
+    focused: Bool, advertisesInputV2: Bool = false, service: Service = .input,
+    adopted: Data? = nil, tunnel: InputTunnel? = nil
   ) {
     stream = Stream(connection)
     self.controller = controller
@@ -78,12 +138,19 @@ final class Session {
     self.peer = peer
     self.size = size
     self.focused = focused
+    self.advertisesInputV2 = advertisesInputV2
+    self.service = service
+    self.adopted = adopted
+    self.tunnel = tunnel
     if !controller { gate.open = !focused }
   }
   func start() {
     stream.ready = { [weak self] _ in
       guard let self else { return }
-      if self.controller { self.stream.send(try frame(["Hello": self.id])) }
+      if self.controller {
+        let hello = try frame(["Hello": self.id])
+        self.stream.send(self.service == .inputV2 ? Data([0x49]) + hello : hello)
+      }
     }
     stream.message = { [weak self] bytes in try self?.process(bytes) }
     stream.closed = { [weak self] error in self?.fail(error ?? Failure("连接已关闭")) }
@@ -101,13 +168,28 @@ final class Session {
     }
     heartbeat = timer
     timer.resume()
-    stream.start(.input)
+    stream.start(service, adopted: adopted)
   }
   func stop() {
+    guard !stopped else { return }
+    stopped = true
     heartbeat?.cancel()
     heartbeat = nil
     connected = false
-    stream.cancel()
+    if let tunnel, service == .inputV2 {
+      stream.finish { [stream] in
+        stream.cancel()
+        tunnel.stop()
+      }
+    } else {
+      stream.cancel()
+      tunnel?.stop()
+    }
+  }
+  func sendClipboard(_ control: ClipboardControl) {
+    guard connected, service == .inputV2, let bytes = try? frame(["Clipboard": control])
+    else { return }
+    stream.send(bytes)
   }
   func fail(_ error: Error) {
     stop()
@@ -142,16 +224,29 @@ final class Session {
         guard let hello = try decoder.decode([String: Welcome].self, from: bytes)["Welcome"],
           hello.id == peer, hello.size.valid
         else { throw invalid }
+        if service == .input && hello.inputV2 == true, let upgrade = upgradesInput {
+          upgradesInput = nil
+          upgrade()
+          return
+        }
         remote = hello.size
         gate = hello.gate
       } else {
         guard try decoder.decode([String: String].self, from: bytes)["Hello"] == peer else {
           throw invalid
         }
-        stream.send(try frame(["Welcome": Welcome(id: id, size: size, gate: gate)]))
+        let welcome = Welcome(
+          id: id, size: size, gate: gate, inputV2: advertisesInputV2 ? true : nil)
+        stream.send(try frame(["Welcome": welcome]))
       }
       connected = true
       try changed?()
+      if service == .inputV2 { clipboardReady?() }
+    } else if service == .inputV2,
+      let controls = try? decoder.decode([String: ClipboardControl].self, from: bytes),
+      let control = controls["Clipboard"]
+    {
+      clipboardControl?(control)
     } else if bytes != Data("\"Pulse\"".utf8) {
       if controller {
         guard let updated = try decoder.decode([String: Gate].self, from: bytes)["Gate"] else {

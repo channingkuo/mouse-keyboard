@@ -1,5 +1,6 @@
 //! Framework-independent local configuration, device identity and LAN runtime.
 
+pub mod clipboard;
 mod discovery;
 pub mod input;
 mod pairing;

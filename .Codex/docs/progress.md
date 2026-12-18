@@ -1,14 +1,20 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-17（准备发版 v0.4.9）。
+最后更新：2026-12-18（准备发版 v0.5.0）。
 
 ## 当前状态
 
-当前工作区版本为 0.4.9。macOS 使用独立的 SwiftPM 应用和 AppKit 菜单栏，Windows 使用 Rust 和 Win32 托盘。两端按 protocol/ 中的 v1 规范通信，独立协议测试用于验证兼容性。旧版 egui 和过渡桥接记录保留作历史参考。
+当前工作区版本为 0.5.0。macOS 使用独立的 SwiftPM 应用和 AppKit 菜单栏，Windows 使用 Rust 和 Win32 托盘。两端兼容 protocol/ 中的 v1 键鼠协议，并通过已认证的能力声明启用 v2 剪贴板。旧版 egui 和过渡桥接记录保留作历史参考。
 
 0.3.0 原生菜单栏改造的验证结果见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。后续版本的验证结果见下方各阶段记录。
 
 ## 已完成
+
+- 2026-12-18 v0.5.0 发版准备 checkpoint。同步 workspace 与锁文件版本，补齐版本说明。本机 Rust 四项检查（39 项测试）、macOS Swift 发布构建和自检、Swift/Rust 协议及 v1 兼容、多流与剪贴板回环通过。三平台安装包由发布工作流验证，实机跨设备剪贴板与输入时延仍待验收。
+
+- 2026-12-18 M4 第 2–4 步 checkpoint（[#3](https://github.com/channingkuo/mouse-keyboard/issues/3)）。双端默认关闭、授权代次、文本和位图、独立数据流、可取消接收进度均已接入。本机 Rust 39 项、macOS 原生自检、Windows x64 交叉 Clippy 及 Swift/Rust 生产和新旧版回环通过。为避免过早发送 STOP_SENDING，接收端读完正文后结束反向半流。macOS 12、Windows 实际桌面及双机注入时延移到任务 5。详见 [009 验证记录](../../docs/maintenance/009-M4剪贴板传输验证.md)。
+
+- 2026-12-17 M4 传输验证 checkpoint（[#3](https://github.com/channingkuo/mouse-keyboard/issues/3)）。本机验证 v2 同连接双向多流、独立取消及冻结 v1 混合版本。Swift v2 控制流按协议标记识别，正常关闭先结束控制流。最低 macOS 与 Windows 实机及真实输入延迟待验收。详见 [009 验证记录](../../docs/maintenance/009-M4剪贴板传输验证.md)。
 
 - 2026-12-17 v0.4.9 发版准备 checkpoint。同步 workspace 与锁文件版本，补齐版本说明。本机 Rust 格式、Clippy、31 项测试和发布构建通过，macOS Swift 发布构建和自检通过，Swift/Rust 双向及 Swift 双端协议回环通过。三平台安装包由发布工作流验证，实机跨设备联动仍待验收。
 
@@ -64,6 +70,6 @@
 - 双机实机验收修复后的跨屏：四方向推过边界、按住按钮拖拽跨屏、快速甩动。
 - Windows 实机验收：三态图标在亮/暗任务栏观感、运行时对话框排版与 Tab 顺序、托盘菜单新状态行、`--menu-smoke` 20 次开关。
 - 物理双机局域网、Windows 桌面、混合 DPI、最低系统及休眠恢复实测。
-- M4–M5 按设计实现剪贴板、补齐实机矩阵与交付。
+- M4 第 5 步待验收 macOS 12 和 Windows 双机输入时延、剪贴板粘贴和原生进度交互，再进入交付。
 
 远端为 private 的 channingkuo/mouse-keyboard。所有 gh 仓库操作显式指定该仓库，推送显式指定 origin。

@@ -6,6 +6,8 @@
 mod glyph;
 
 #[cfg(windows)]
+mod clipboard_progress;
+#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod editor;

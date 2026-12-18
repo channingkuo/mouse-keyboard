@@ -8,9 +8,10 @@ Share one keyboard and mouse between two computers on the same local network. Mo
 - **Two ways to switch.** Cross any configured edge of the primary display, with proportional mapping or alignment to a shared corner. Double-press **Esc** within 350 ms to switch directly and place the pointer at the center of the destination display. A macOS controller hides its pointer while you control the receiver and restores it when you return.
 - **LAN pairing.** Discover devices on the same IPv4 LAN or add one by IP. Compare and approve the pairing code on both computers. Saved pairings let you select an authorized peer or remove it later. Sharing uses one active controller–receiver session and one primary display per computer.
 - **Native menus and preferences.** Use the macOS menu bar or Windows system tray to check sharing status, rename the device, change UDP ports, switch between Simplified Chinese and English, and configure launch at login on supported systems. Select the version and author row to open the project repository.
+- **Clipboard sharing.** When both computers enable **Share Clipboard** during an authorized sharing session, copying UTF-8 text or a bitmap on either computer writes the available formats to the other computer's system clipboard. Off by default. Text is limited to 256 KiB; PNG bitmaps are limited to 32 MiB encoded and 32 MiB decoded RGBA, with at most 8192 pixels per edge and 8,388,608 pixels total. Files, HTML, RTF, and drag-and-drop are not included. Large image transfers show a non-activating progress panel with a Cancel button.
 - **Pause and diagnostics.** Pause sharing from the menu or with the emergency shortcut. The app releases forwarded keys and buttons when sharing stops or the connection is lost. Select **Copy** next to an error to copy its complete text to the local clipboard.
 
-Clipboard synchronization for text and images is planned. See the [Chinese user guide](docs/usage.md) for setup, screen alignment, and troubleshooting.
+To use clipboard sharing, select **Share Clipboard** in the menu on both computers after pairing and starting a sharing session. The menu reports whether clipboard sharing is waiting for the peer, syncing, or unsupported by the peer. Only copies made after synchronization starts are sent; content already on the clipboard is not replayed. The contents are sent when you copy even if you do not paste them, and a completed sync replaces the peer's existing system clipboard. Disabling the option on either computer, pausing sharing, or disconnecting stops new clipboard transfers. See the [Chinese user guide](docs/usage.md) for setup, clipboard details, screen alignment, and troubleshooting.
 
 ## Install
 
@@ -71,7 +72,7 @@ On an interactive Windows desktop, run `cargo run -p mouse-keyboard --release --
 
 ### Protocol and packaging
 
-Run `bash protocol/test.sh` on a Mac with Swift and Rust installed to test pairing and input messages between the Swift and Rust implementations using loopback connections and synthetic input. Real keyboard and pointer behavior still needs an interactive two-computer test.
+Run `bash protocol/test.sh` on a Mac with Swift and Rust installed to test pairing and input messages between the Swift and Rust implementations using loopback connections and synthetic input. `bash protocol/test_legacy.sh`, `bash protocol/test_multistream.sh`, and `bash protocol/test_clipboard.sh` cover frozen v1 compatibility, same-connection multistream cancellation, and the production clipboard loopback. Real keyboard, pointer, and clipboard behavior still needs an interactive two-computer test.
 
 Prepare [version-specific release notes](.github/release-notes/README.md) for the version in the root `Cargo.toml`. Open a pull request from `main` into `release`. Contributor pull requests require approval from the repository owner. The repository owner can merge their own release pull requests using the ruleset's pull-request bypass. After merging, the [release workflow](.github/workflows/ci.yml) runs the platform and protocol checks and publishes the macOS Apple Silicon and Intel DMGs, the Windows x64 NSIS installer, and SHA-256 checksums.
 

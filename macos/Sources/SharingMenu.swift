@@ -210,6 +210,22 @@ final class SharingMenu {
       menu, t("启用键鼠共享", "Enable sharing"), checked: s.enabled,
       enabled: s.ready && s.role != "Unselected"
     ) { [model] in model.send("toggle") }
+    let clipboard = t("共享剪贴板", "Share Clipboard")
+    row(menu, clipboard, checked: s.clipboardEnabled, enabled: s.ready) {
+      [model] in model.send("clipboard")
+    }
+    if s.clipboardEnabled {
+      switch s.clipboardStatus {
+      case .off, .unavailable:
+        label(menu, t("剪贴板 · 等待共享会话", "Clipboard · Waiting for session"))
+      case .waiting:
+        label(menu, t("剪贴板 · 等待对端启用", "Clipboard · Waiting for peer"))
+      case .unsupported:
+        label(menu, t("剪贴板 · 对端版本不支持", "Clipboard · Peer unsupported"))
+      case .active:
+        label(menu, t("剪贴板 · 自动同步复制内容", "Clipboard · Syncs new copies"))
+      }
+    }
     choice(
       menu, t("本机角色", "Role"), "role", s.role,
       [("Server", t("主控端", "Controller")), ("Client", t("接收端", "Receiver"))])

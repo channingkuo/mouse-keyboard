@@ -1,8 +1,8 @@
 //! Tray event loop: owns the notification icon, the menu window and command dispatch.
 
-use crate::{editor, icon, menu, permissions, startup};
+use crate::{clipboard_progress, editor, icon, menu, permissions, startup};
 use mouse_keyboard_core::{Command, Language, Runtime};
-use std::{io, ptr};
+use std::{io, ptr, sync::Arc};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::{
@@ -93,13 +93,24 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let window_address = hwnd as usize;
-    let runtime = Runtime::start_with_input(
-        std::sync::Arc::new(mouse_keyboard_platform::NativeInput::new()),
+    clipboard_progress::Panel::register(instance)?;
+    let progress = Arc::new(clipboard_progress::Inbox::new(window_address));
+    let clipboard = Arc::new(mouse_keyboard_platform::NativeClipboard::new(
+        window_address,
+        {
+            let progress = progress.clone();
+            move |value| progress.publish(value)
+        },
+    )?);
+    let runtime = Runtime::start_with_clipboard(
+        Arc::new(mouse_keyboard_platform::NativeInput::new()),
+        clipboard,
         move || unsafe {
             PostMessageW(window_address as HWND, REFRESH, 0, 0);
         },
     )?;
     let mut problem = None;
+    let mut progress_panel = None;
     let mut message = MSG::default();
     loop {
         match unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } {
@@ -171,7 +182,33 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
                     None => problem,
                 };
                 runtime.set_configuration_focused(false);
+                clipboard_progress::Panel::refresh(
+                    &mut progress_panel,
+                    hwnd,
+                    instance,
+                    runtime.snapshot().language,
+                    &progress,
+                );
                 let _ = tray.refresh(&runtime.snapshot(), problem.is_some());
+            }
+            (window, clipboard_progress::UPDATE) if window == hwnd => {
+                clipboard_progress::Panel::refresh(
+                    &mut progress_panel,
+                    hwnd,
+                    instance,
+                    runtime.snapshot().language,
+                    &progress,
+                );
+            }
+            (window, clipboard_progress::CANCEL) if window == hwnd => {
+                progress.cancel(message.wParam);
+                clipboard_progress::Panel::refresh(
+                    &mut progress_panel,
+                    hwnd,
+                    instance,
+                    runtime.snapshot().language,
+                    &progress,
+                );
             }
             (window, REFRESH) if window == hwnd => {
                 let _ = tray.refresh(&runtime.snapshot(), problem.is_some());

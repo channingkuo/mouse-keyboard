@@ -121,6 +121,7 @@ struct Profile: Codable {
     case discoveryPort = "discovery_port"
     case pairingPort = "pairing_port"
     case inputPort = "input_port"
+    case clipboardEnabled = "clipboard_enabled"
   }
   var schema = 1
   static let hostName = deviceName(ProcessInfo.processInfo.hostName)
@@ -138,6 +139,7 @@ struct Profile: Codable {
   var discoveryPort: UInt16 = 47833
   var pairingPort: UInt16 = 47834
   var inputPort: UInt16? = 47835
+  var clipboardEnabled: Bool? = false
   var layout: Layout? = Layout()
   var selected: Peer? {
     peers.first { $0.id == layout?.target } ?? (peers.count == 1 ? peers.first : nil)

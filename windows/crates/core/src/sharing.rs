@@ -14,6 +14,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    clipboard::{self, ClipboardPlatform, ClipboardStatus},
     input::{Alignment, Disposition, Edge, Injection, InputPlatform, Screen, Size},
     route::{Event, Receiver, Router},
     share_transport as wire,
@@ -63,6 +64,7 @@ pub(crate) struct Report {
     pub state: SharingState,
     pub screen: Option<Screen>,
     pub port: Option<u16>,
+    pub clipboard: ClipboardStatus,
     generation: u64,
 }
 
@@ -81,6 +83,8 @@ impl Sharing {
         identity: Arc<Identity>,
         ip: Ipv4Addr,
         focus: watch::Receiver<Focus>,
+        clipboard: Option<Arc<dyn ClipboardPlatform>>,
+        clipboard_enabled: watch::Receiver<(bool, u64)>,
     ) -> std::io::Result<Self> {
         let (desired, incoming) = watch::channel((0, Desired::default()));
         let report = Arc::new(Mutex::new(Report::default()));
@@ -90,6 +94,21 @@ impl Sharing {
             changed: changed.clone(),
             releases: Mutex::new(Vec::new()),
         };
+        let clipboard = clipboard.map(|platform| {
+            let report = report.clone();
+            let changed = changed.clone();
+            clipboard::Service::new(
+                platform,
+                clipboard_enabled,
+                Arc::new(move |status| {
+                    let mut report = report.lock().unwrap();
+                    if report.clipboard != status {
+                        report.clipboard = status;
+                        changed.notify_one();
+                    }
+                }),
+            )
+        });
         let worker = thread::Builder::new()
             .name("mouse-keyboard-input".into())
             .spawn(move || {
@@ -97,7 +116,9 @@ impl Sharing {
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(run(incoming, platform, identity, ip, focus, &updater)),
+                    Ok(rt) => rt.block_on(run(
+                        incoming, platform, identity, ip, focus, &updater, clipboard,
+                    )),
                     Err(error) => updater
                         .update(|report| report.state = SharingState::Failed(error.to_string())),
                 }
@@ -188,6 +209,7 @@ async fn run(
     ip: Ipv4Addr,
     focus: watch::Receiver<Focus>,
     reporter: &Reporter,
+    clipboard: Option<clipboard::Service>,
 ) {
     loop {
         let (generation, desired) = commands.borrow_and_update().clone();
@@ -201,6 +223,14 @@ async fn run(
                 },
                 screen: screen.clone(),
                 port: None,
+                clipboard: if clipboard
+                    .as_ref()
+                    .is_some_and(|service| service.enabled.borrow().0)
+                {
+                    ClipboardStatus::Waiting
+                } else {
+                    ClipboardStatus::Off
+                },
                 generation,
             }
         });
@@ -228,12 +258,27 @@ async fn run(
                 Role::Server => match desired.target {
                     Some((peer, remote)) => {
                         let bound = SocketAddrV4::new(ip, 0);
-                        let channel =
+                        let mut channel =
                             wire::dial(&identity, bound, remote, peer.fingerprint).await?;
+                        let (mut size, mut gate, upgrade) =
+                            hello(&mut channel, identity.id, peer.id).await?;
+                        if upgrade && clipboard.is_some() {
+                            channel.connection.close(0_u8.into(), b"");
+                            drop(channel);
+                            channel = wire::dial_with_protocols(
+                                &identity,
+                                bound,
+                                remote,
+                                peer.fingerprint,
+                                &[wire::INPUT_V2],
+                            )
+                            .await?;
+                            (size, gate, _) = hello(&mut channel, identity.id, peer.id).await?;
+                        }
                         control(
                             channel,
+                            (size, gate),
                             &*platform,
-                            identity.id,
                             Controller {
                                 peer,
                                 screen,
@@ -241,6 +286,7 @@ async fn run(
                                 alignment: desired.alignment,
                                 focus: focus.clone(),
                                 reporter,
+                                clipboard: clipboard.as_ref(),
                             },
                         )
                         .await
@@ -259,7 +305,7 @@ async fn run(
                             screen,
                             peer,
                             focus.clone(),
-                            reporter,
+                            (reporter, clipboard.as_ref()),
                         )
                         .await
                     }
@@ -290,6 +336,14 @@ async fn run(
         }
         reporter.update(|report| {
             report.port = None;
+            report.clipboard = if clipboard
+                .as_ref()
+                .is_some_and(|service| service.enabled.borrow().0)
+            {
+                ClipboardStatus::Waiting
+            } else {
+                ClipboardStatus::Off
+            };
             report.state = SharingState::Failed(
                 result
                     .err()
@@ -308,13 +362,21 @@ enum ToReceiver {
     Hello(Uuid),
     Input { epoch: u64, event: Event },
     Pulse,
+    Clipboard(clipboard::Message),
 }
 
 #[derive(Serialize, Deserialize)]
 enum ToController {
-    Welcome { id: Uuid, size: Size, gate: Gate },
+    Welcome {
+        id: Uuid,
+        size: Size,
+        gate: Gate,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "inputV2")]
+        input_v2: Option<bool>,
+    },
     Gate(Gate),
     Pulse,
+    Clipboard(clipboard::Message),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,12 +432,53 @@ struct Controller<'a> {
     alignment: Alignment,
     focus: watch::Receiver<Focus>,
     reporter: &'a Reporter,
+    clipboard: Option<&'a clipboard::Service>,
+}
+
+async fn hello(channel: &mut wire::Channel, id: Uuid, peer: Uuid) -> Result<(Size, Gate, bool)> {
+    wire::write(&mut channel.send, &ToReceiver::Hello(id)).await?;
+    let frame = timeout(HELLO, wire::read::<ToController>(&mut channel.recv)).await??;
+    let ToController::Welcome {
+        id: expected,
+        size,
+        gate,
+        input_v2,
+    } = frame
+    else {
+        return Err("对端未接受输入会话。".into());
+    };
+    if expected != peer || !size.usable() {
+        return Err("接收端身份或主屏参数不匹配。".into());
+    }
+    Ok((size, gate, !channel.v2 && input_v2 == Some(true)))
+}
+
+fn attach_clipboard(
+    channel: &wire::Channel,
+    service: Option<&clipboard::Service>,
+    controller: bool,
+) -> Option<clipboard::Link> {
+    let service = service?;
+    if channel.v2 {
+        Some(service.start(controller, channel.connection.clone()))
+    } else {
+        legacy_clipboard_status(service);
+        None
+    }
+}
+
+fn legacy_clipboard_status(service: &clipboard::Service) {
+    (service.report)(if service.enabled.borrow().0 {
+        ClipboardStatus::Unsupported
+    } else {
+        ClipboardStatus::Off
+    });
 }
 
 async fn control(
     mut channel: wire::Channel,
+    (size, mut remote): (Size, Gate),
     platform: &dyn InputPlatform,
-    id: Uuid,
     controller: Controller<'_>,
 ) -> Result<()> {
     let Controller {
@@ -385,20 +488,9 @@ async fn control(
         alignment,
         mut focus,
         reporter,
+        clipboard,
     } = controller;
-    wire::write(&mut channel.send, &ToReceiver::Hello(id)).await?;
-    let frame = timeout(HELLO, wire::read::<ToController>(&mut channel.recv)).await??;
-    let ToController::Welcome {
-        id: expected,
-        size,
-        gate: mut remote,
-    } = frame
-    else {
-        return Err("对端未接受输入会话。".into());
-    };
-    if expected != peer.id || !size.usable() {
-        return Err("接收端身份或主屏参数不匹配。".into());
-    }
+    let mut link = attach_clipboard(&channel, clipboard, true);
     let (tx, mut outgoing) = mpsc::channel(64);
     let router = Arc::new(Mutex::new(Router::new(
         screen.clone(),
@@ -466,6 +558,12 @@ async fn control(
                 match frame.ok_or("输入连接已结束。")?? {
                     ToController::Gate(gate) => remote = gate,
                     ToController::Pulse => {},
+                    ToController::Clipboard(message) if channel.v2 => {
+                        if !clipboard::Link::forward(&mut link, message) {
+                            reporter.update(|report| report.clipboard = ClipboardStatus::Failed);
+                            wire::write(&mut channel.send, &ToReceiver::Clipboard(clipboard::Message::State(false))).await?;
+                        }
+                    }
                     _ => return Err("对端发送了无效输入响应。".into()),
                 }
                 last_seen = tokio::time::Instant::now();
@@ -476,6 +574,15 @@ async fn control(
                     return Err("本机显示器已变化，已归还本机控制。".into());
                 }
                 wire::write(&mut channel.send, &ToReceiver::Pulse).await?;
+                if !channel.v2 { if let Some(service) = clipboard { legacy_clipboard_status(service); } }
+            }
+            message = clipboard::Link::outgoing(&mut link) => {
+                let message = message.unwrap_or_else(|| {
+                    link = None;
+                    reporter.update(|report| report.clipboard = ClipboardStatus::Failed);
+                    clipboard::Message::State(false)
+                });
+                wire::write(&mut channel.send, &ToReceiver::Clipboard(message)).await?;
             }
             event = outgoing.recv() => {
                 let fault = router.lock().unwrap().fault();
@@ -500,10 +607,19 @@ async fn serve(
     screen: Screen,
     peer: Peer,
     focus: watch::Receiver<Focus>,
-    reporter: &Reporter,
+    (reporter, clipboard): (&Reporter, Option<&clipboard::Service>),
 ) -> Result<()> {
     platform.check_injection()?;
-    let endpoint = wire::listen(identity, addr, peer.fingerprint)?;
+    let endpoint = if clipboard.is_some() {
+        wire::listen_with_protocols(
+            identity,
+            addr,
+            peer.fingerprint,
+            &[wire::INPUT_V2, wire::INPUT_V1],
+        )?
+    } else {
+        wire::listen(identity, addr, peer.fingerprint)?
+    };
     reporter.update(|report| {
         report.state = SharingState::Listening;
         report.port = endpoint.local_addr().ok().map(|addr| addr.port());
@@ -523,7 +639,7 @@ async fn serve(
             identity.id,
             &peer,
             focus.clone(),
-            reporter,
+            (reporter, clipboard),
         )
         .await
         {
@@ -539,6 +655,13 @@ async fn serve(
             return Err("接收端显示器已变化，正在刷新。".into());
         }
         reporter.phase(SharingState::Listening);
+        if let Some(service) = clipboard {
+            (service.report)(if service.enabled.borrow().0 {
+                ClipboardStatus::Waiting
+            } else {
+                ClipboardStatus::Off
+            });
+        }
     }
 }
 
@@ -549,7 +672,7 @@ async fn receive(
     id: Uuid,
     peer: &Peer,
     mut focus: watch::Receiver<Focus>,
-    reporter: &Reporter,
+    (reporter, clipboard): (&Reporter, Option<&clipboard::Service>),
 ) -> Result<()> {
     let hello = timeout(HELLO, wire::read::<ToReceiver>(&mut channel.recv)).await??;
     if !matches!(hello, ToReceiver::Hello(expected) if expected == peer.id) {
@@ -558,6 +681,7 @@ async fn receive(
     if platform.primary_screen().ok().as_ref() != Some(&screen) {
         return Err("接收端显示器已变化，正在刷新。".into());
     }
+    let mut waiting_for_upgrade = !channel.v2 && clipboard.is_some();
     let mut gate = Gate::from(*focus.borrow_and_update());
     wire::write(
         &mut channel.send,
@@ -565,6 +689,7 @@ async fn receive(
             id,
             size: screen.size,
             gate,
+            input_v2: waiting_for_upgrade.then_some(true),
         },
     )
     .await?;
@@ -573,6 +698,7 @@ async fn receive(
         remote_size: None,
         paused: !gate.open,
     });
+    let mut link = attach_clipboard(&channel, clipboard, false);
     let mut receiver = Receiver::new(platform, screen.clone(), &reporter.releases);
     let mut incoming = pump::<ToReceiver>(channel.recv);
     let mut heartbeat = ticker();
@@ -594,9 +720,26 @@ async fn receive(
                     return Err("接收端显示器已变化，已结束旧输入会话。".into());
                 }
                 wire::write(&mut channel.send, &ToController::Pulse).await?;
+                if !channel.v2 { if let Some(service) = clipboard { legacy_clipboard_status(service); } }
+            }
+            message = clipboard::Link::outgoing(&mut link) => {
+                let message = message.unwrap_or_else(|| {
+                    link = None;
+                    reporter.update(|report| report.clipboard = ClipboardStatus::Failed);
+                    clipboard::Message::State(false)
+                });
+                wire::write(&mut channel.send, &ToController::Clipboard(message)).await?;
             }
             frame = incoming.frames.recv() => {
-                match frame.ok_or("控制连接已结束。")?? {
+                let frame = match frame.ok_or("控制连接已结束。")? {
+                    Err(error) if waiting_for_upgrade && matches!(
+                        error.downcast_ref::<quinn::ReadExactError>(),
+                        Some(quinn::ReadExactError::FinishedEarly(0))
+                    ) => return Ok(()),
+                    result => result?,
+                };
+                waiting_for_upgrade = false;
+                match frame {
                     ToReceiver::Pulse => {},
                     ToReceiver::Input { epoch, event }
                         if Gate::from(*focus.borrow()) == gate && gate.open && epoch == gate.epoch =>
@@ -604,6 +747,13 @@ async fn receive(
                         receiver.apply(event)?;
                     }
                     ToReceiver::Input { .. } => {},
+                    ToReceiver::Clipboard(message) if channel.v2 => {
+                        if !clipboard::Link::forward(&mut link, message) {
+                            reporter.update(|report| report.clipboard = ClipboardStatus::Failed);
+                            wire::write(&mut channel.send, &ToController::Clipboard(clipboard::Message::State(false))).await?;
+                        }
+                    }
+                    ToReceiver::Clipboard(_) => return Err("剪贴板消息需要 v2。".into()),
                     ToReceiver::Hello(_) => return Err("输入会话不允许重新声明身份。".into()),
                 }
                 last_seen = tokio::time::Instant::now();
@@ -635,6 +785,8 @@ mod tests {
             receiver.clone(),
             Ipv4Addr::LOCALHOST,
             focus_rx,
+            None,
+            tokio::sync::watch::channel((false, 0)).1,
         )
         .unwrap();
         service.update(Desired {
