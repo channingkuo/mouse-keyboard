@@ -10,6 +10,10 @@
 
 ## 已完成
 
+- 2026-12-19 [#14](https://github.com/channingkuo/mouse-keyboard/issues/14) macOS 正式接入阶段 checkpoint。使用仅监听回环地址的只读 WebDAV 卷，Finder 原生复制控制目标和取消。独立处理 WebDAV 元数据，避免 AppKit 在写剪贴板时同步检查文件 URL 而阻塞同一个线程。正文沿用 v3，重叠范围共用对齐块和每批次稀疏缓存。最后一个读连接中止时关闭相应 v3 流，Rust 源端停止，剪贴板条目仍可重新粘贴。在真实 Finder 和生产 Swift/Rust 回环中用 512 MiB 文件验证停止、目标清理和逐字节重贴。Rust 四项、Windows 交叉 Clippy 和 Swift/Rust 双向回环通过。真实 Windows 机器与 macOS 12 桌面仍待实测。
+
+- 2026-12-19 [#14](https://github.com/channingkuo/mouse-keyboard/issues/14) macOS 第二轮原型 checkpoint。用只读回环 WebDAV 卷将文件 URL 发给 Finder，桥接和合成数据源独立运行。macOS 27.0.1 用 ⌘V 显示原生复制进度。点击停止后目标目录为空，主请求在发送 17039360 / 134217728 字节时中止，桥接和数据源在同一毫秒记录退出。用原剪贴板重贴并核对 SHA-256 通过。选用可关闭的文件系统读取来传递取消，避免 File Provider 在 Finder 停止后继续物化文件。正式接入需合并重叠范围并复用 v3 批次，真实 Windows 双机验证待完成。复测见 [WebDAV 原型](../../scripts/clipboard-file-probe/README.md)。
+
 - 2026-12-19 [#14](https://github.com/channingkuo/mouse-keyboard/issues/14) 阶段 checkpoint。Windows 虚拟文件描述符请求 Shell 进度，OLE 异步操作在取消时立即唤醒当前批次的挂起读取。先停止发出新请求，再限时收尾已有文件流，使同一剪贴板条目可重贴并避免对端误报连接重置。Rust 四项检查、Windows x64 交叉 Clippy、Explorer 原型 C++ 交叉编译及 Swift/Rust v3 取消重贴回环通过。Windows 真实桌面的原生进度和取消回调待验证。
 
 - macOS 27.0.1 的 [File Provider 原型](../../scripts/clipboard-file-probe/README.md) 覆盖 Finder 自身复制与应用发布 URL 两条路径。Finder 显示系统复制窗口及不定进度。停止后目标目录为空，后台下载仍完成。重贴并核对 SHA-256 通过。生产 macOS 接收路径继续使用当前可取消进度，直至原生路径能同时满足正文进度和取消。

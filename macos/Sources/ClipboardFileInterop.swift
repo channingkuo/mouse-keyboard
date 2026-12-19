@@ -1,13 +1,14 @@
 import AppKit
 import Network
 
-// Production v3 interoperability with a named pasteboard and a simulated Finder copy.
+// Production v3 interoperability with a named pasteboard and the actual mounted files.
 final class ClipboardFileInterop {
   private static var fixture: ClipboardFileInterop?
   private let local: Identity
   private let peer: String
   private let dial: Bool
-  private let pasteboard = NSPasteboard.withUniqueName()
+  private let finderTest = ProcessInfo.processInfo.environment["MK_CLIPBOARD_FINDER_TEST"] != nil
+  private lazy var pasteboard = finderTest ? NSPasteboard.general : NSPasteboard.withUniqueName()
   private let directory: URL
   private var listener: NWListener?
   private var tunnels: [ObjectIdentifier: InputTunnel] = [:]
@@ -74,7 +75,7 @@ final class ClipboardFileInterop {
       }
       listener.start(queue: .main)
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 24) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + (fixture.finderTest ? 120 : 24)) {
       fixture.finish(Failure("File clipboard fixture timed out"))
     }
   }
@@ -131,14 +132,34 @@ final class ClipboardFileInterop {
       Self.output("file-ready")
     case .paste where !staged:
       staged = true
+      if finderTest {
+        copied = true
+        Self.output("finder-ready")
+        return
+      }
       do {
         guard let entries = pasteboard.pasteboardItems, entries.count == 2 else {
           throw Failure("Remote file items were not published")
         }
         let urls = entries.compactMap { $0.string(forType: .fileURL).flatMap(URL.init(string:)) }
         guard urls.count == 2 else { throw Failure("Missing Finder placeholder URLs") }
-        let first = try simulatePaste(urls, folder: "paste-1")
-        verify(first, repeatURLs: urls)
+        Task { @MainActor in
+          do {
+            let directory = self.directory
+            try await Task.detached {
+              try Self.copyAndVerify(urls, into: directory.appendingPathComponent("paste-1"))
+              try Self.copyAndVerify(urls, into: directory.appendingPathComponent("paste-2"))
+            }.value
+            let source = self.directory.appendingPathComponent("原件.bin")
+            try Data((0..<65_537).map { UInt8(truncatingIfNeeded: $0 * 3) }).write(to: source)
+            self.pasteboard.clearContents()
+            guard self.pasteboard.writeObjects([source as NSURL]) else {
+              throw Failure("Local file copy failed")
+            }
+            self.copied = true
+            Self.output("pasted")
+          } catch { self.finish(error) }
+        }
       } catch {
         finish(error)
       }
@@ -146,41 +167,16 @@ final class ClipboardFileInterop {
     }
   }
 
-  private func simulatePaste(_ urls: [URL], folder: String) throws -> URL {
-    let target = directory.appendingPathComponent(folder, isDirectory: true)
+  private static func copyAndVerify(_ urls: [URL], into target: URL) throws {
     try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
     for url in urls {
       try FileManager.default.copyItem(at: url, to: target.appendingPathComponent(url.lastPathComponent))
     }
-    return target
-  }
-
-  private func verify(_ folder: URL, repeatURLs: [URL]?) {
     let expected = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0) })
-    let payload = folder.appendingPathComponent("图.bin")
-    let empty = folder.appendingPathComponent("空.txt")
-    guard let body = try? Data(contentsOf: payload), let emptyBody = try? Data(contentsOf: empty) else {
-      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
-        self?.verify(folder, repeatURLs: repeatURLs)
-      }
-      return
-    }
-    guard body == expected, emptyBody.isEmpty else {
-      finish(Failure("Pasted file bytes did not match the source")); return
-    }
-    do {
-      if let repeatURLs {
-        verify(try simulatePaste(repeatURLs, folder: "paste-2"), repeatURLs: nil)
-      } else {
-        let source = directory.appendingPathComponent("原件.bin")
-        try Data((0..<65_537).map { UInt8(truncatingIfNeeded: $0 * 3) }).write(to: source)
-        pasteboard.clearContents()
-        guard pasteboard.writeObjects([source as NSURL]) else { throw Failure("Local file copy failed") }
-        copied = true
-        Self.output("pasted")
-      }
-    } catch {
-      finish(error)
+    let payload = try Data(contentsOf: target.appendingPathComponent("图.bin"))
+    let empty = try Data(contentsOf: target.appendingPathComponent("空.txt"))
+    guard payload == expected, empty.isEmpty else {
+      throw Failure("Pasted file bytes did not match the source")
     }
   }
 
@@ -189,7 +185,8 @@ final class ClipboardFileInterop {
     session?.stop()
     listener?.cancel()
     tunnels.values.forEach { $0.stop() }
-    pasteboard.releaseGlobally()
+    if !finderTest { pasteboard.releaseGlobally() }
+    ClipboardDAVMount.waitForCleanup()
     try? FileManager.default.removeItem(at: directory)
     if let error {
       fputs("File clipboard interop failed: \(error.localizedDescription)\n", stderr)

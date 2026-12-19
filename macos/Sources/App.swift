@@ -135,7 +135,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     item.button?.toolTip = "Mouse Keyboard · " + s.summary
   }
 
-  func applicationWillTerminate(_ notification: Notification) { model.stop() }
+  func applicationWillTerminate(_ notification: Notification) {
+    model.stop()
+    ClipboardDAVMount.waitForCleanup()
+  }
 }
 
 @main

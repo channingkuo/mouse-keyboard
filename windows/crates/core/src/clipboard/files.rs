@@ -71,6 +71,7 @@ pub(super) async fn serve(
         return Err("Repeated clipboard file batch".into());
     }
 
+    let stopped = send.stopped();
     let work = async {
         let manifest = wire::encode_manifest(selected.descriptions())?;
         let mut sequence = 0;
@@ -190,6 +191,7 @@ pub(super) async fn serve(
     let result = tokio::select! {
         biased;
         _ = source.changed() => Err("Clipboard file revision revoked".into()),
+        _ = stopped => Err("Clipboard file consumer stopped reading".into()),
         result = timeout(LIFETIME, work) => result?,
     };
     if result.is_err() {

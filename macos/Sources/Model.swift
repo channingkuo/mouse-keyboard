@@ -558,12 +558,6 @@ final class Model {
         self.state.clipboardStatus = status
       }
       sync.issue = { [weak self] description in self?.problem = description }
-      sync.fileProgressChanged = { [weak self] fraction, cancel in
-        guard let self else { return }
-        DispatchQueue.main.async {
-          self.progress.update(fraction, cancel: cancel, snapshot: self.state, files: true)
-        }
-      }
       sync.progressChanged = { [weak self] fraction, cancel in
         guard let self else { return }
         DispatchQueue.main.async {
