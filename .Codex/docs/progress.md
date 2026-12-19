@@ -1,6 +1,6 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-18（准备发版 v0.5.2）。
+最后更新：2026-12-19（#14 Windows 修复与 Finder 原型）。
 
 ## 当前状态
 
@@ -9,6 +9,10 @@
 0.3.0 原生菜单栏改造的验证结果见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。后续版本的验证结果见下方各阶段记录。
 
 ## 已完成
+
+- 2026-12-19 [#14](https://github.com/channingkuo/mouse-keyboard/issues/14) 阶段 checkpoint。Windows 虚拟文件描述符请求 Shell 进度，OLE 异步操作在取消时立即唤醒当前批次的挂起读取。先停止发出新请求，再限时收尾已有文件流，使同一剪贴板条目可重贴并避免对端误报连接重置。Rust 四项检查、Windows x64 交叉 Clippy、Explorer 原型 C++ 交叉编译及 Swift/Rust v3 取消重贴回环通过。Windows 真实桌面的原生进度和取消回调待验证。
+
+- macOS 27.0.1 的 [File Provider 原型](../../scripts/clipboard-file-probe/README.md) 覆盖 Finder 自身复制与应用发布 URL 两条路径。Finder 显示系统复制窗口及不定进度。停止后目标目录为空，后台下载仍完成。重贴并核对 SHA-256 通过。生产 macOS 接收路径继续使用当前可取消进度，直至原生路径能同时满足正文进度和取消。
 
 - 2026-12-18 v0.5.2 发版准备 checkpoint。将 workspace 与锁文件版本升至 0.5.2，补充按需文件剪贴板、统一共享开关及图片文件复制修复的版本说明。发布 PR 合并后由发布工作流验证三平台打包并发布，随后关闭 #3 与 #12。
 

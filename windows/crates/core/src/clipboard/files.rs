@@ -1,6 +1,7 @@
 //! On-demand I/O for an authenticated clipboard file revision.
 
 use std::{
+    future::pending,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc as blocking, Arc, Mutex,
@@ -204,22 +205,65 @@ fn success(mut data: Vec<u8>) -> Vec<u8> {
 }
 
 struct Request {
-    lease: Option<u64>,
+    lease: Lease,
     kind: u8,
     payload: Vec<u8>,
     reply: blocking::SyncSender<Result<Vec<u8>>>,
+    _wake: WakeOnDrop,
 }
 
-#[derive(Default)]
+struct WakeOnDrop(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        if let Some(wake) = self.0.take() {
+            wake();
+        }
+    }
+}
+
+/// Allows a native consumer to dispatch calls while waiting for a file reply.
+pub trait FileRequestWait {
+    fn wake_on_reply(&self) -> Box<dyn FnOnce() + Send>;
+    fn wait_for_reply(&self, timeout: Duration) -> Result<()>;
+}
+
+#[derive(Clone)]
+struct Lease {
+    generation: u64,
+    count: Arc<AtomicUsize>,
+    cancelled: watch::Receiver<bool>,
+}
+
 struct Leases {
     generation: u64,
     count: Arc<AtomicUsize>,
+    cancelled: watch::Sender<bool>,
+}
+
+impl Default for Leases {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            count: Arc::default(),
+            cancelled: watch::channel(false).0,
+        }
+    }
 }
 
 impl Leases {
+    fn snapshot(&self) -> Lease {
+        Lease {
+            generation: self.generation,
+            count: self.count.clone(),
+            cancelled: self.cancelled.subscribe(),
+        }
+    }
+
     fn expire(&mut self) {
         self.generation += 1;
-        self.count = Arc::new(AtomicUsize::new(0));
+        self.count = Arc::default();
+        self.cancelled = watch::channel(false).0;
     }
 }
 
@@ -268,28 +312,33 @@ impl RemoteFiles {
 
     /// Called by a native clipboard consumer outside the input/runtime threads.
     pub fn describe(&self) -> Result<Arc<[FileDescription]>> {
-        if !self.authorized() {
-            return Err("Clipboard file revision revoked".into());
-        }
-        let mut manifest = self.manifest.lock().unwrap();
-        if let Some(files) = &*manifest {
-            return Ok(files.clone());
-        }
-        self.fetch_descriptions(&mut manifest)
+        self.describe_in(self.snapshot(), false, None)
     }
 
     /// The shell can ask for descriptors again when pasting the same entry.
     pub fn refresh_descriptions(&self) -> Result<Arc<[FileDescription]>> {
-        let mut manifest = self.manifest.lock().unwrap();
-        self.fetch_descriptions(&mut manifest)
+        self.describe_in(self.snapshot(), true, None)
     }
 
-    fn fetch_descriptions(
+    fn snapshot(&self) -> Lease {
+        self.leases.lock().unwrap().snapshot()
+    }
+
+    fn describe_in(
         &self,
-        manifest: &mut Option<Arc<[FileDescription]>>,
+        lease: Lease,
+        refresh: bool,
+        wait: Option<&dyn FileRequestWait>,
     ) -> Result<Arc<[FileDescription]>> {
-        let files: Arc<[FileDescription]> =
-            wire::decode_manifest(&self.request(None, DESCRIBE, Vec::new())?)?.into();
+        self.check_lease(&lease)?;
+        if !refresh {
+            if let Some(files) = &*self.manifest.lock().unwrap() {
+                return Ok(files.clone());
+            }
+        }
+        let bytes = self.request(lease, DESCRIBE, Vec::new(), wait)?;
+        let files: Arc<[FileDescription]> = wire::decode_manifest(&bytes)?.into();
+        let mut manifest = self.manifest.lock().unwrap();
         if files.len() != self.count
             || manifest
                 .as_ref()
@@ -301,47 +350,115 @@ impl RemoteFiles {
         Ok(files)
     }
 
-    pub fn open(self: &Arc<Self>, index: usize) -> Result<RemoteFile> {
-        let files = self.describe()?;
-        if files.get(index).is_none() || !self.authorized() {
-            return Err("Clipboard file unavailable".into());
-        }
+    pub fn batch(self: &Arc<Self>) -> Arc<RemoteFileBatch> {
         let leases = self.leases.lock().unwrap();
-        leases.count.fetch_add(1, Ordering::Relaxed);
-        Ok(RemoteFile {
+        let lease = leases.snapshot();
+        lease.count.fetch_add(1, Ordering::Relaxed);
+        Arc::new(RemoteFileBatch {
             source: self.clone(),
-            files,
-            index,
-            generation: leases.generation,
-            count: leases.count.clone(),
+            lease,
         })
     }
 
-    fn request(&self, lease: Option<u64>, kind: u8, payload: Vec<u8>) -> Result<Vec<u8>> {
+    pub fn open(self: &Arc<Self>, index: usize) -> Result<RemoteFile> {
+        self.batch().open(index, None)
+    }
+
+    fn check_lease(&self, lease: &Lease) -> Result<()> {
         if !self.authorized() {
             return Err("Clipboard file revision revoked".into());
         }
+        if self.leases.lock().unwrap().generation != lease.generation {
+            return Err("Clipboard file batch is no longer active".into());
+        }
+        Ok(())
+    }
+
+    fn request(
+        &self,
+        lease: Lease,
+        kind: u8,
+        payload: Vec<u8>,
+        wait: Option<&dyn FileRequestWait>,
+    ) -> Result<Vec<u8>> {
+        self.check_lease(&lease)?;
         let (reply, result) = blocking::sync_channel(1);
-        self.requests.try_send(Request {
-            lease,
-            kind,
-            payload,
-            reply,
-        })?;
-        let data = result.recv_timeout(IDLE)??;
-        if !self.authorized() {
-            return Err("Clipboard file revision revoked".into());
-        }
+        self.requests
+            .try_send(Request {
+                lease: lease.clone(),
+                kind,
+                payload,
+                reply,
+                _wake: WakeOnDrop(wait.map(FileRequestWait::wake_on_reply)),
+            })
+            .map_err(|error| error.to_string())?;
+        let data = match wait {
+            Some(wait) => {
+                wait.wait_for_reply(IDLE)?;
+                result.try_recv()??
+            }
+            None => result.recv_timeout(IDLE)??,
+        };
+        self.check_lease(&lease)?;
         Ok(data)
     }
 }
 
-pub struct RemoteFile {
+/// A single paste owns a lease on the current QUIC batch. Canceling does not
+/// revoke the clipboard revision, so a subsequent paste can obtain a new lease.
+pub struct RemoteFileBatch {
     source: Arc<RemoteFiles>,
+    lease: Lease,
+}
+
+impl RemoteFileBatch {
+    pub fn cancel(&self) {
+        let mut leases = self.source.leases.lock().unwrap();
+        if leases.generation == self.lease.generation {
+            leases.cancelled.send_replace(true);
+            leases.expire();
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        *self.lease.cancelled.borrow()
+    }
+
+    pub fn describe(
+        &self,
+        refresh: bool,
+        wait: Option<&dyn FileRequestWait>,
+    ) -> Result<Arc<[FileDescription]>> {
+        self.source.describe_in(self.lease.clone(), refresh, wait)
+    }
+
+    pub fn open(
+        self: &Arc<Self>,
+        index: usize,
+        wait: Option<&dyn FileRequestWait>,
+    ) -> Result<RemoteFile> {
+        let files = self.describe(false, wait)?;
+        if files.get(index).is_none() {
+            return Err("Clipboard file unavailable".into());
+        }
+        Ok(RemoteFile {
+            batch: self.clone(),
+            files,
+            index,
+        })
+    }
+}
+
+impl Drop for RemoteFileBatch {
+    fn drop(&mut self) {
+        self.lease.count.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub struct RemoteFile {
+    batch: Arc<RemoteFileBatch>,
     files: Arc<[FileDescription]>,
     index: usize,
-    generation: u64,
-    count: Arc<AtomicUsize>,
 }
 
 impl RemoteFile {
@@ -350,9 +467,16 @@ impl RemoteFile {
     }
 
     pub fn read(&self, offset: u64, output: &mut [u8]) -> Result<()> {
-        if !self.source.authorized() {
-            return Err("Clipboard file revision revoked".into());
-        }
+        self.read_with_wait(offset, output, None)
+    }
+
+    pub fn read_with_wait(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        wait: Option<&dyn FileRequestWait>,
+    ) -> Result<()> {
+        self.batch.source.check_lease(&self.batch.lease)?;
         wire::range(self.description(), offset, output.len())
             .map_err(|_| "Clipboard file range invalid")?;
         if output.is_empty() {
@@ -362,7 +486,10 @@ impl RemoteFile {
         request.extend_from_slice(&(self.index as u32).to_be_bytes());
         request.extend_from_slice(&offset.to_be_bytes());
         request.extend_from_slice(&(output.len() as u32).to_be_bytes());
-        let data = self.source.request(Some(self.generation), READ, request)?;
+        let data = self
+            .batch
+            .source
+            .request(self.batch.lease.clone(), READ, request, wait)?;
         if output.len() != data.len() {
             return Err("Clipboard file response has incorrect length".into());
         }
@@ -371,13 +498,8 @@ impl RemoteFile {
     }
 }
 
-impl Drop for RemoteFile {
-    fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::Release);
-    }
-}
-
 struct ClientBatch {
+    lease: Lease,
     send: SendStream,
     recv: RecvStream,
     started: Instant,
@@ -387,10 +509,10 @@ struct ClientBatch {
 }
 
 impl ClientBatch {
-    async fn open(connection: &Connection, revision: FileRevision, id: u64) -> Result<Self> {
-        let (mut send, recv) = connection.open_bi().await?;
-        send.write_all(&wire::stream_header(revision, id)).await?;
+    async fn open(connection: &Connection, lease: Lease) -> Result<Self> {
+        let (send, recv) = connection.open_bi().await?;
         Ok(Self {
+            lease,
             send,
             recv,
             started: Instant::now(),
@@ -438,8 +560,16 @@ impl ClientBatch {
 
     async fn finish(mut self) {
         let _ = self.send.finish();
-        // Wait for peer FIN before starting another batch on this connection.
-        let _ = timeout(Duration::from_secs(2), self.recv.read_chunk(1, true)).await;
+        // A canceled request can still have one range reply in flight. Drain it
+        // so the peer sees EOF and releases its single incoming batch before retry.
+        let drained = timeout(Duration::from_secs(2), async {
+            while self.recv.read_chunk(MAX_RANGE, true).await?.is_some() {}
+            Ok::<(), quinn::ReadError>(())
+        })
+        .await;
+        if !matches!(drained, Ok(Ok(()))) {
+            self.abort();
+        }
     }
 }
 
@@ -457,6 +587,15 @@ async fn client(
         let request = tokio::select! {
             biased;
             _ = current.changed() => break,
+            _ = async {
+                match &mut batch {
+                    Some(batch) => { let _ = batch.lease.cancelled.wait_for(|value| *value).await; }
+                    None => pending().await,
+                }
+            } => {
+                batch.take().unwrap().finish().await;
+                continue;
+            },
             request = requests.recv() => match request {
                 Some(request) => request,
                 None => break,
@@ -465,7 +604,7 @@ async fn client(
                 let expired = batch.as_ref().is_some_and(ClientBatch::expired);
                 let unleased = {
                     let mut leases = leases.lock().unwrap();
-                    if expired {
+                    if expired && batch.as_ref().is_some_and(|active| active.lease.generation == leases.generation) {
                         leases.expire();
                     }
                     leases.count.load(Ordering::Acquire) == 0
@@ -479,22 +618,39 @@ async fn client(
             }
         };
         if batch.as_ref().is_some_and(ClientBatch::expired) {
-            leases.lock().unwrap().expire();
-            batch.take().unwrap().finish().await;
+            let expired = batch.take().unwrap();
+            {
+                let mut leases = leases.lock().unwrap();
+                if expired.lease.generation == leases.generation {
+                    leases.expire();
+                }
+            }
+            expired.abort();
         }
-        if request
-            .lease
-            .is_some_and(|lease| lease != leases.lock().unwrap().generation)
-        {
+        let generation = request.lease.generation;
+        if generation != leases.lock().unwrap().generation {
             let _ = request
                 .reply
                 .try_send(Err("Clipboard file batch expired".into()));
             continue;
         }
+        if batch
+            .as_ref()
+            .is_some_and(|active| active.lease.generation != generation)
+        {
+            batch.take().unwrap().finish().await;
+        }
+        let mut cancelled = request.lease.cancelled.clone();
         let work = async {
             if batch.is_none() {
                 let id = ids.fetch_add(1, Ordering::Relaxed) + 1;
-                batch = Some(ClientBatch::open(&connection, revision, id).await?);
+                batch = Some(ClientBatch::open(&connection, request.lease.clone()).await?);
+                batch
+                    .as_mut()
+                    .unwrap()
+                    .send
+                    .write_all(&wire::stream_header(revision, id))
+                    .await?;
             }
             let batch = batch.as_mut().unwrap();
             let limit = IDLE.min(LIFETIME.saturating_sub(batch.started.elapsed()));
@@ -503,16 +659,26 @@ async fn client(
         let outcome = tokio::select! {
             biased;
             _ = current.changed() => break,
+            _ = async { let _ = cancelled.wait_for(|value| *value).await; } => {
+                let _ = request.reply.try_send(Err("Clipboard file batch cancelled".into()));
+                drop(request);
+                if let Some(batch) = batch.take() {
+                    batch.finish().await;
+                }
+                continue;
+            },
             outcome = timeout(IDLE, work) => outcome.unwrap_or_else(|err| Err(err.into())),
         };
-        let failed = outcome.is_err();
-        let _ = request.reply.try_send(outcome);
-        if failed {
-            leases.lock().unwrap().expire();
+        if outcome.is_err() {
+            let mut leases = leases.lock().unwrap();
+            if leases.generation == generation {
+                leases.expire();
+            }
             if let Some(batch) = batch.take() {
                 batch.abort();
             }
         }
+        let _ = request.reply.try_send(outcome);
     }
     if let Some(batch) = batch {
         batch.abort();

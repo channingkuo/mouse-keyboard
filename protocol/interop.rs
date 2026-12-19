@@ -542,7 +542,14 @@ async fn exercise_files(fixture: &str, swift_dials: bool) {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "原件.bin");
         assert_eq!(files[0].length, 65_537);
-        let data = remote.open(0).unwrap();
+        let cancelled = remote.batch();
+        let first = cancelled.open(0, None).unwrap();
+        first.read(0, &mut [0; 1024]).unwrap();
+        cancelled.cancel();
+        assert!(first.read(1024, &mut [0]).is_err());
+        let retry = remote.batch();
+        retry.describe(true, None).unwrap();
+        let data = retry.open(0, None).unwrap();
         let mut body = vec![0; 65_537];
         data.read(0, &mut body).unwrap();
         assert!(body
