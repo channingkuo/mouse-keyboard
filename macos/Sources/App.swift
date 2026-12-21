@@ -167,6 +167,7 @@ struct Entry {
       Task {
         do {
           try checkUpdateManifest()
+          try await checkLatestReleaseFallback()
           try await MacUpdateInstall.selfTest()
           print("Update verification and rollback checks OK")
           exit(0)
