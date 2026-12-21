@@ -38,7 +38,8 @@ fn hex<const N: usize>(value: &str) -> io::Result<[u8; N]> {
     if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(io::Error::other("Invalid hexadecimal value"));
     }
-    for (out, pair) in decoded.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    let (pairs, _) = value.as_bytes().as_chunks::<2>();
+    for (out, pair) in decoded.iter_mut().zip(pairs) {
         *out = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
     }
     Ok(decoded)
