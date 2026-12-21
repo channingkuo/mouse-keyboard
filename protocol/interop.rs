@@ -420,7 +420,7 @@ async fn exercise_files(
     use crate::{
         clipboard::{
             tests::{TestFileBoard, TestSelection},
-            FileDescription,
+            FileDescription, MAX_FILE_READ,
         },
         store::fingerprint,
         test_input::FakeInput,
@@ -526,10 +526,11 @@ async fn exercise_files(
     assert_eq!(events.recv().await.as_deref(), Some("file-ready"));
 
     let reads = Arc::new(AtomicU64::new(0));
+    const TEST_BYTES: usize = 32 * 1024 * 1024;
     let length = if finder_destination.is_some() {
         512 * 1024 * 1024
     } else {
-        300_000
+        TEST_BYTES as u64
     };
     board.copy(Arc::new(TestSelection {
         files: vec![
@@ -618,7 +619,7 @@ async fn exercise_files(
         let files = remote.describe().unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "原件.bin");
-        assert_eq!(files[0].length, 65_537);
+        assert_eq!(files[0].length, TEST_BYTES as u64 + 1);
         let cancelled = remote.batch();
         let first = cancelled.open(0, None).unwrap();
         first.read(0, &mut [0; 1024]).unwrap();
@@ -627,8 +628,13 @@ async fn exercise_files(
         let retry = remote.batch();
         retry.describe(true, None).unwrap();
         let data = retry.open(0, None).unwrap();
-        let mut body = vec![0; 65_537];
-        data.read(0, &mut body).unwrap();
+        let mut body = vec![0; TEST_BYTES + 1];
+        let started = std::time::Instant::now();
+        for (index, block) in body.chunks_mut(MAX_FILE_READ).enumerate() {
+            data.read((index * MAX_FILE_READ) as u64, block).unwrap();
+        }
+        let rate = (body.len() as f64 / (1024.0 * 1024.0)) / started.elapsed().as_secs_f64();
+        eprintln!("Swift → Rust core loopback {rate:.1} MiB/s");
         assert!(body
             .into_iter()
             .enumerate()

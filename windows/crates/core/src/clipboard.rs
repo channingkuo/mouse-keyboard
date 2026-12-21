@@ -4,7 +4,9 @@ mod file_wire;
 mod files;
 
 pub use file_wire::{FileDescription, MAX_FILES, MAX_RANGE};
-pub use files::{FileRequestWait, FileSelection, RemoteFile, RemoteFileBatch, RemoteFiles};
+pub use files::{
+    FileRequestWait, FileSelection, RemoteFile, RemoteFileBatch, RemoteFiles, MAX_FILE_READ,
+};
 
 use file_wire::FileRevision;
 use std::{

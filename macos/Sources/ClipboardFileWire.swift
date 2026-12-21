@@ -15,6 +15,7 @@ enum ClipboardFileWire {
   static let maxCount = 128
   static let maxManifest = 64 * 1024
   static let maxRange = 256 * 1024
+  static let readAheadRanges = 8
   static let maxBytes: UInt64 = 1024 * 1024 * 1024
 
   static func integer(_ data: Data, _ offset: Int, _ size: Int) -> UInt64 {
@@ -340,6 +341,34 @@ final class ClipboardFileChannel {
   @MainActor func request(_ type: UInt8, _ payload: Data, limit: Int) async throws -> Data {
     sequence += 1
     try await send(ClipboardFileWire.frame(sequence, type, payload))
+    return try await reply(sequence, type: type, limit: limit)
+  }
+
+  @MainActor func readRanges(file: Int, offset: UInt64, length: Int) async throws -> Data {
+    let block = ClipboardFileWire.maxRange
+    precondition((1...(block * ClipboardFileWire.readAheadRanges)).contains(length))
+    let first = sequence + 1
+    var frames = Data()
+    for start in stride(from: 0, to: length, by: block) {
+      var payload = Data()
+      ClipboardFileWire.append(UInt64(file), 4, to: &payload)
+      ClipboardFileWire.append(offset + UInt64(start), 8, to: &payload)
+      ClipboardFileWire.append(UInt64(min(block, length - start)), 4, to: &payload)
+      sequence += 1
+      frames.append(ClipboardFileWire.frame(sequence, 2, payload))
+    }
+    try await send(frames)
+    var result = Data(capacity: length)
+    for start in stride(from: 0, to: length, by: block) {
+      let count = min(block, length - start)
+      let data = try await reply(first + UInt64(start / block), type: 2, limit: count)
+      guard data.count == count else { throw Failure("Incomplete clipboard file reply") }
+      result.append(data)
+    }
+    return result
+  }
+
+  @MainActor private func reply(_ sequence: UInt64, type: UInt8, limit: Int) async throws -> Data {
     guard let (number, kind, data) = try await frame(limit: limit + 1),
       number == sequence, kind == type, let status = data.first, status <= 7
     else { throw Failure("Invalid clipboard file reply") }

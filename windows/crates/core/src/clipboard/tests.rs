@@ -574,8 +574,13 @@ async fn cancelling_a_file_paste_interrupts_a_pending_read_and_allows_a_retry() 
             .await
             .unwrap();
 
-        let (_, kind, _) = file::read_frame(&mut recv, 16).await.unwrap().unwrap();
-        assert_eq!(kind, file::READ);
+        for start in (0..super::MAX_FILE_READ).step_by(file::MAX_RANGE) {
+            let (sequence, kind, request) = file::read_frame(&mut recv, 16).await.unwrap().unwrap();
+            assert_eq!(kind, file::READ);
+            assert_eq!(sequence, 2 + (start / file::MAX_RANGE) as u64);
+            assert_eq!(&request[4..12], &(start as u64).to_be_bytes());
+            assert_eq!(&request[12..], &(file::MAX_RANGE as u32).to_be_bytes());
+        }
         pending.send(()).unwrap();
         assert!(file::read_frame(&mut recv, 16).await.unwrap().is_none());
         // Keep the response pending after the peer stops requesting ranges.
@@ -598,7 +603,7 @@ async fn cancelling_a_file_paste_interrupts_a_pending_read_and_allows_a_retry() 
     let reader = first.clone();
     let blocked = tokio::task::spawn_blocking(move || {
         let stream = reader.open(0, None).unwrap();
-        assert!(stream.read(0, &mut [0]).is_err());
+        assert!(stream.read(0, &mut vec![0; super::MAX_FILE_READ]).is_err());
         assert!(stream.read(0, &mut [0]).is_err());
     });
     timeout(deadline, read_started).await.unwrap().unwrap();

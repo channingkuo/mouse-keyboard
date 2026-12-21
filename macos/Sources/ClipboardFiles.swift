@@ -303,7 +303,6 @@ final class ClipboardFiles {
         if response.first == 0, count > 0 {
           total += UInt64(count)
           status?(.reading)
-          try await Task.sleep(nanoseconds: UInt64(count) * 1_000_000_000 / (16 * 1024 * 1024))
         }
       default:
         response = Data([5])

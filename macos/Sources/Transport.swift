@@ -24,7 +24,11 @@ enum Service: String {
     let multiplexed = self.multiplexed || protocols?.contains { Service(rawValue: $0)?.multiplexed == true } == true
     options.initialMaxStreamsBidirectional = multiplexed ? 4 : 1
     options.initialMaxStreamsUnidirectional = multiplexed ? 4 : 0
-    if multiplexed {
+    if self == .inputV3 || protocols?.contains(Service.inputV3.rawValue) == true {
+      options.initialMaxData = 8 * 1024 * 1024
+      options.initialMaxStreamDataBidirectionalLocal = 2 * 1024 * 1024
+      options.initialMaxStreamDataBidirectionalRemote = 2 * 1024 * 1024
+    } else if multiplexed {
       options.initialMaxData = 512 * 1024
       options.initialMaxStreamDataBidirectionalLocal = 128 * 1024
       options.initialMaxStreamDataBidirectionalRemote = 128 * 1024
