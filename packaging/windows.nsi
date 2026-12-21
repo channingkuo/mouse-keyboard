@@ -1,4 +1,6 @@
 Unicode true
+!include "FileFunc.nsh"
+Var StageUpdate
 !define PUBLISHER "ChanningKuo"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MouseKeyboard"
 Name "Mouse Keyboard"
@@ -20,22 +22,43 @@ Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
 
+Function .onInit
+    StrCpy $StageUpdate 0
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/STAGEUPDATE" $1
+    IfErrors done
+    StrCpy $StageUpdate 1
+    SetSilent silent
+done:
+FunctionEnd
+
 Section
     SetOutPath "$INSTDIR"
     ClearErrors
     File "${BINARY}"
     IfErrors 0 installed
-    MessageBox MB_ICONSTOP "Close Mouse Keyboard from the system tray and run Setup again."
+    MessageBox MB_ICONSTOP "Close Mouse Keyboard from the system tray and run Setup again." /SD IDOK
+    SetErrorLevel 2
     Abort
 installed:
+    ClearErrors
     File "..\LICENSE"
+    IfErrors stagingFailed
     WriteUninstaller "$INSTDIR\uninstall.exe"
+    IfErrors stagingFailed
+    StrCmp $StageUpdate 1 done
     CreateShortcut "$SMPROGRAMS\Mouse Keyboard.lnk" "$INSTDIR\mouse-keyboard.exe"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Mouse Keyboard"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\mouse-keyboard.exe"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+    Goto done
+stagingFailed:
+    SetErrorLevel 2
+    Abort
+done:
 SectionEnd
 
 Section "Uninstall"

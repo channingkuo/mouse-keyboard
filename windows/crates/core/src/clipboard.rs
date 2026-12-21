@@ -4,7 +4,7 @@ mod file_wire;
 mod files;
 
 pub use file_wire::{FileDescription, MAX_FILES, MAX_RANGE};
-pub use files::{FileSelection, RemoteFile, RemoteFiles};
+pub use files::{FileRequestWait, FileSelection, RemoteFile, RemoteFileBatch, RemoteFiles};
 
 use file_wire::FileRevision;
 use std::{
@@ -1102,6 +1102,16 @@ impl Worker {
         Ok(())
     }
 
+    fn serve_file(&mut self, send: SendStream, recv: RecvStream) {
+        let source = self.source.subscribe();
+        let batches = self.incoming_batch.clone();
+        let reading = Arc::new(AtomicBool::new(false));
+        self.file_reading = reading.clone();
+        self.file_server = Some(tokio::spawn(async move {
+            let _ = files::serve(send, recv, source, batches, reading).await;
+        }));
+    }
+
     async fn run(mut self, mut messages: mpsc::Receiver<Message>) {
         let mut enabled = self.service.enabled.clone();
         let mut preference = *enabled.borrow_and_update();
@@ -1118,7 +1128,20 @@ impl Worker {
         }
         let mut tick = interval(POLL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut pending_file = None;
         loop {
+            if !self.file.ready {
+                pending_file = None;
+            }
+            if self
+                .file_server
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished)
+            {
+                if let Some((send, recv)) = pending_file.take() {
+                    self.serve_file(send, recv);
+                }
+            }
             let result = tokio::select! {
                 biased;
                 change = enabled.changed() => {
@@ -1158,16 +1181,14 @@ impl Worker {
                     match header {
                         Some(Ok(Some(ClassifiedStream::Payload(incoming)))) => self.receive_payload(incoming),
                         Some(Ok(Some(ClassifiedStream::Files(send, recv))))
-                            if self.v3 && self.file.ready
-                                && self.file_server.as_ref().is_none_or(JoinHandle::is_finished) =>
+                            if self.v3 && self.file.ready =>
                         {
-                            let source = self.source.subscribe();
-                            let batches = self.incoming_batch.clone();
-                            let reading = Arc::new(AtomicBool::new(false));
-                            self.file_reading = reading.clone();
-                            self.file_server = Some(tokio::spawn(async move {
-                                let _ = files::serve(send, recv, source, batches, reading).await;
-                            }));
+                            if self.file_server.as_ref().is_none_or(JoinHandle::is_finished) {
+                                self.serve_file(send, recv);
+                            } else if pending_file.is_none() {
+                                // A new paste can arrive while a reset is unwinding the old stream.
+                                pending_file = Some((send, recv));
+                            }
                         }
                         _ => {}
                     }

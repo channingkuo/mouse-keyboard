@@ -540,3 +540,81 @@ async fn v3_file_generations_order_and_revoke_lazy_batches_in_both_directions() 
     bridge.abort();
     until(|| !last.authorized()).await;
 }
+
+#[tokio::test]
+async fn cancelling_a_file_paste_interrupts_a_pending_read_and_allows_a_retry() {
+    use super::file_wire as file;
+    use tokio::sync::oneshot;
+
+    let deadline = Duration::from_secs(2);
+    let (consumer, producer) = connect_protocol(wire::INPUT_V3).await;
+    let revision = file::FileRevision {
+        generation: 1,
+        file_generation: 1,
+        version: 1,
+    };
+    let (_authorization, current) = watch::channel(Some(revision));
+    let remote = RemoteFiles::start(consumer.connection, revision, current, Arc::default(), 1);
+    let manifest = file::encode_manifest(&[FileDescription {
+        name: "large.bin".into(),
+        length: 512 * 1024 * 1024,
+    }])
+    .unwrap();
+    let (pending, read_started) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut send, mut recv) = producer.connection.accept_bi().await.unwrap();
+        let mut header = [0; file::STREAM_HEADER];
+        recv.read_exact(&mut header).await.unwrap();
+        assert_eq!(file::parse_header(&header).unwrap(), (revision, 1));
+        let (sequence, kind, _) = file::read_frame(&mut recv, 16).await.unwrap().unwrap();
+        assert_eq!(kind, file::DESCRIBE);
+        let mut reply = vec![0];
+        reply.extend(manifest);
+        send.write_all(&file::encode_frame(sequence, kind, &reply))
+            .await
+            .unwrap();
+
+        let (_, kind, _) = file::read_frame(&mut recv, 16).await.unwrap().unwrap();
+        assert_eq!(kind, file::READ);
+        pending.send(()).unwrap();
+        assert!(file::read_frame(&mut recv, 16).await.unwrap().is_none());
+        // Keep the response pending after the peer stops requesting ranges.
+        // The local read must wake before we time out and stop the receive half.
+        assert_eq!(send.stopped().await.unwrap(), Some(0x32u8.into()));
+
+        let (mut send, mut recv) = producer.connection.accept_bi().await.unwrap();
+        recv.read_exact(&mut header).await.unwrap();
+        assert_eq!(file::parse_header(&header).unwrap(), (revision, 2));
+        let (sequence, kind, _) = file::read_frame(&mut recv, 16).await.unwrap().unwrap();
+        assert_eq!(kind, file::READ);
+        send.write_all(&file::encode_frame(sequence, kind, &[0, 42]))
+            .await
+            .unwrap();
+        assert!(file::read_frame(&mut recv, 16).await.unwrap().is_none());
+        send.finish().unwrap();
+    });
+
+    let first = remote.batch();
+    let reader = first.clone();
+    let blocked = tokio::task::spawn_blocking(move || {
+        let stream = reader.open(0, None).unwrap();
+        assert!(stream.read(0, &mut [0]).is_err());
+        assert!(stream.read(0, &mut [0]).is_err());
+    });
+    timeout(deadline, read_started).await.unwrap().unwrap();
+    first.cancel();
+    timeout(deadline, blocked).await.unwrap().unwrap();
+    assert!(first.cancelled());
+    assert!(remote.authorized());
+
+    let retry = remote.batch();
+    first.cancel();
+    let copied = tokio::task::spawn_blocking(move || {
+        let stream = retry.open(0, None).unwrap();
+        let mut bytes = [0];
+        stream.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [42]);
+    });
+    timeout(deadline * 2, copied).await.unwrap().unwrap();
+    timeout(deadline, peer).await.unwrap().unwrap();
+}

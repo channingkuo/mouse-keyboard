@@ -48,7 +48,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   static let shared = AppDelegate()
   private lazy var item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   private let model = Model()
-  private lazy var sharingMenu = SharingMenu(model: model)
+  private lazy var updateWindow = UpdateWindow()
+  private lazy var sharingMenu = SharingMenu(model: model) { [weak self] in
+    guard let self else { return }
+    self.updateWindow.check(english: self.model.state.language == "English")
+  }
   private var tracking = false
   private let testing = CommandLine.arguments.contains("--menu-smoke")
 
@@ -80,7 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       return
     }
     model.updated = { [weak self] in self?.refresh() }
-    model.start()
+    model.start(onReady: MacUpdateInstall.markReady)
     refresh()
   }
 
@@ -135,7 +139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     item.button?.toolTip = "Mouse Keyboard · " + s.summary
   }
 
-  func applicationWillTerminate(_ notification: Notification) { model.stop() }
+  func applicationWillTerminate(_ notification: Notification) {
+    model.stop()
+    ClipboardDAVMount.waitForCleanup()
+  }
 }
 
 @main
@@ -149,6 +156,26 @@ struct Entry {
     if args.dropFirst().first == "--clipboard-file-interop" {
       try ClipboardFileInterop.start(Array(args.dropFirst(2)))
       CFRunLoopRun()
+      return
+    }
+    if args.count == 4, args[1] == "--apply-update" {
+      MacUpdateInstall.run(target: args[2], tag: args[3])
+    }
+    if args.contains("--update-self-test") {
+      let app = NSApplication.shared
+      app.setActivationPolicy(.prohibited)
+      Task {
+        do {
+          try checkUpdateManifest()
+          try await MacUpdateInstall.selfTest()
+          print("Update verification and rollback checks OK")
+          exit(0)
+        } catch {
+          print(error.localizedDescription)
+          exit(1)
+        }
+      }
+      app.run()
       return
     }
     if args.contains("--self-test") {

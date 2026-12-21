@@ -88,6 +88,7 @@ pub(crate) struct Panel {
     hwnd: HWND,
     bar: HWND,
     ticket: usize,
+    cancel_message: u32,
 }
 
 impl Panel {
@@ -104,6 +105,7 @@ impl Panel {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hbrBackground: (COLOR_WINDOW + 1) as _,
+            cbWndExtra: std::mem::size_of::<isize>() as i32,
             lpszClassName: name.as_ptr(),
             ..Default::default()
         };
@@ -118,6 +120,8 @@ impl Panel {
         instance: HINSTANCE,
         language: Language,
         ticket: usize,
+        title: &str,
+        cancel_message: u32,
     ) -> io::Result<Self> {
         let foreground = unsafe { GetForegroundWindow() };
         let dpi = unsafe { GetDpiForWindow(foreground) }.max(96);
@@ -141,7 +145,7 @@ impl Panel {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 wide("MouseKeyboardClipboardProgress").as_ptr(),
-                wide(&t(language, "正在接收剪贴板", "Receiving clipboard")).as_ptr(),
+                wide(title).as_ptr(),
                 WS_POPUP | WS_CAPTION | WS_SYSMENU,
                 x,
                 y,
@@ -160,9 +164,11 @@ impl Panel {
             hwnd,
             bar: ptr::null_mut(),
             ticket,
+            cancel_message,
         };
         panel.bar = unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ticket as isize);
+            SetWindowLongPtrW(hwnd, 0, cancel_message as isize);
             CreateWindowExW(
                 0,
                 PROGRESS_CLASSW,
@@ -212,13 +218,33 @@ impl Panel {
             *panel = None;
             return;
         };
-        if panel.as_ref().is_none_or(|panel| panel.ticket != ticket) {
-            *panel = Self::new(owner, instance, language, ticket).ok();
-        }
+        let title = t(language, "正在接收剪贴板", "Receiving clipboard");
+        Self::show(panel, owner, instance, language, ticket, &title, CANCEL);
         if let Some(panel) = panel {
-            let position = progress.received.saturating_mul(100) / progress.total.max(1);
-            unsafe { SendMessageW(panel.bar, PBM_SETPOS, position.min(100), 0) };
+            panel.position(progress.received as u64, progress.total as u64);
         }
+    }
+
+    pub(crate) fn show(
+        panel: &mut Option<Self>,
+        owner: HWND,
+        instance: HINSTANCE,
+        language: Language,
+        ticket: usize,
+        title: &str,
+        cancel_message: u32,
+    ) {
+        if panel
+            .as_ref()
+            .is_none_or(|panel| panel.ticket != ticket || panel.cancel_message != cancel_message)
+        {
+            *panel = Self::new(owner, instance, language, ticket, title, cancel_message).ok();
+        }
+    }
+
+    pub(crate) fn position(&self, received: u64, total: u64) {
+        let position = received.saturating_mul(100) / total.max(1);
+        unsafe { SendMessageW(self.bar, PBM_SETPOS, position.min(100) as usize, 0) };
     }
 }
 
@@ -239,7 +265,8 @@ unsafe extern "system" fn window_proc(
         WM_CLOSE | WM_COMMAND if message == WM_CLOSE || wparam & 0xffff == CANCEL_ID => {
             let owner = GetWindow(hwnd, GW_OWNER);
             let ticket = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize;
-            PostMessageW(owner, CANCEL, ticket, 0);
+            let cancel_message = GetWindowLongPtrW(hwnd, 0) as u32;
+            PostMessageW(owner, cancel_message, ticket, 0);
             ShowWindow(hwnd, SW_HIDE);
             0
         }

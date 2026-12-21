@@ -3,9 +3,11 @@
 #![allow(non_snake_case)]
 
 use super::{register, sequence, Memory, Result, MARKER};
-use mouse_keyboard_core::clipboard::{FileDescription, RemoteFile, RemoteFiles};
+use mouse_keyboard_core::clipboard::{
+    FileDescription, FileRequestWait, RemoteFile, RemoteFileBatch, RemoteFiles,
+};
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     ffi::c_void,
     mem::ManuallyDrop,
     ptr,
@@ -21,29 +23,34 @@ use windows::{
     Win32::{
         Foundation::{
             BOOL, DATA_S_SAMEFORMATETC, DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED,
-            E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HGLOBAL, OLE_E_ADVISENOTSUPPORTED,
-            STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER, STG_E_MEDIUMFULL,
-            STG_E_READFAULT, STG_E_REVERTED, S_FALSE, S_OK,
+            E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HANDLE, HGLOBAL, OLE_E_ADVISENOTSUPPORTED,
+            STG_E_ACCESSDENIED, STG_E_INUSE, STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER,
+            STG_E_MEDIUMFULL, STG_E_READFAULT, STG_E_REVERTED, S_FALSE, S_OK,
         },
         System::{
             Com::{
-                CoTaskMemAlloc, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC,
-                IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, DATADIR_GET,
-                DVASPECT_CONTENT, FORMATETC, LOCKTYPE, STATFLAG, STATFLAG_NONAME, STATSTG, STGC,
-                STGMEDIUM, STGMEDIUM_0, STGM_READ, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR,
-                STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
+                CoTaskMemAlloc, CoWaitForMultipleHandles, IAdviseSink, IBindCtx, IDataObject,
+                IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl, IStream,
+                IStream_Impl, COWAIT_DISPATCH_CALLS, DATADIR_GET, DVASPECT_CONTENT, FORMATETC,
+                LOCKTYPE, STATFLAG, STATFLAG_NONAME, STATSTG, STGC, STGMEDIUM, STGMEDIUM_0,
+                STGM_READ, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END,
+                STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
             },
             Ole::{OleInitialize, OleSetClipboard, OleUninitialize},
         },
         UI::Shell::{
-            SHCreateStdEnumFmtEtc, FD_ATTRIBUTES, FD_FILESIZE, FD_UNICODE, FILEDESCRIPTORW,
+            IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc,
+            FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW,
         },
     },
 };
 use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_CANCELLED},
     Globalization::{CompareStringOrdinal, CSTR_EQUAL},
     System::{
-        DataExchange::GetClipboardOwner, Ole::OleIsCurrentClipboard, Threading::GetCurrentThreadId,
+        DataExchange::GetClipboardOwner,
+        Ole::OleIsCurrentClipboard,
+        Threading::{CreateEventW, GetCurrentThreadId, SetEvent},
     },
     UI::WindowsAndMessaging::{
         DispatchMessageW, GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW,
@@ -157,6 +164,8 @@ fn serve(formats: Formats, commands: mpsc::Receiver<Publish>, owner: &AtomicUsiz
                         formats,
                         remote: remote.clone(),
                         described: OnceCell::new(),
+                        async_mode: Cell::new(true),
+                        operation: RefCell::new(None),
                     });
                     unsafe { OleSetClipboard(&object) }
                         .map(|()| {
@@ -269,24 +278,67 @@ impl Formats {
     }
 }
 
-#[implement(IDataObject)]
+#[implement(IDataObject, IDataObjectAsyncCapability)]
 struct FileDataObject {
     formats: Formats,
     remote: Arc<RemoteFiles>,
     described: OnceCell<Arc<[FileDescription]>>,
+    async_mode: Cell<bool>,
+    operation: RefCell<Option<Arc<RemoteFileBatch>>>,
+}
+
+impl IDataObjectAsyncCapability_Impl for FileDataObject_Impl {
+    fn SetAsyncMode(&self, enabled: BOOL) -> WinResult<()> {
+        self.async_mode.set(enabled.as_bool());
+        Ok(())
+    }
+
+    fn GetAsyncMode(&self) -> WinResult<BOOL> {
+        Ok(self.async_mode.get().into())
+    }
+
+    fn StartOperation(&self, _: Option<&IBindCtx>) -> WinResult<()> {
+        let mut operation = self.operation.borrow_mut();
+        if operation.is_some() {
+            return Err(STG_E_INUSE.into());
+        }
+        *operation = Some(self.remote.batch());
+        Ok(())
+    }
+
+    fn InOperation(&self) -> WinResult<BOOL> {
+        Ok(self.operation.borrow().is_some().into())
+    }
+
+    fn EndOperation(&self, result: HRESULT, _: Option<&IBindCtx>, _: u32) -> WinResult<()> {
+        if let Some(batch) = self.operation.borrow_mut().take() {
+            if result.is_err() {
+                batch.cancel();
+            }
+        }
+        Ok(())
+    }
 }
 
 impl FileDataObject {
-    fn descriptions(&self, refresh: bool) -> WinResult<&[FileDescription]> {
+    fn descriptions(
+        &self,
+        batch: &RemoteFileBatch,
+        refresh: bool,
+    ) -> WinResult<&[FileDescription]> {
         if let Some(files) = self.described.get() {
             if refresh {
-                self.remote
-                    .refresh_descriptions()
-                    .map_err(|_| STG_E_READFAULT)?;
+                let event = ReplyEvent::new()?;
+                batch
+                    .describe(true, Some(&event))
+                    .map_err(|_| self.read_error(batch))?;
             }
             return Ok(files);
         }
-        let files = self.remote.describe().map_err(|_| STG_E_READFAULT)?;
+        let event = ReplyEvent::new()?;
+        let files = batch
+            .describe(false, Some(&event))
+            .map_err(|_| self.read_error(batch))?;
         let names: Vec<_> = files
             .iter()
             .map(|file| file.name.encode_utf16().collect::<Vec<_>>())
@@ -307,6 +359,9 @@ impl FileDataObject {
         let _ = self.described.set(files);
         Ok(self.described.get().ok_or(STG_E_READFAULT)?)
     }
+    fn read_error(&self, batch: &RemoteFileBatch) -> HRESULT {
+        batch_error(batch, &self.remote)
+    }
 }
 
 impl IDataObject_Impl for FileDataObject_Impl {
@@ -316,8 +371,11 @@ impl IDataObject_Impl for FileDataObject_Impl {
         if !self.remote.authorized() {
             return Err(STG_E_REVERTED.into());
         }
+        // Do not hold the RefCell borrow while pumping COM calls.
+        let operation = self.operation.borrow().clone();
         if format.cfFormat == self.formats.descriptor {
-            let files = self.descriptions(true)?;
+            let batch = operation.unwrap_or_else(|| self.remote.batch());
+            let files = self.descriptions(&batch, true)?;
             let mut descriptors =
                 Vec::with_capacity(4 + files.len() * size_of::<FILEDESCRIPTORW>());
             descriptors.extend_from_slice(&(files.len() as u32).to_le_bytes());
@@ -330,7 +388,8 @@ impl IDataObject_Impl for FileDataObject_Impl {
                 filename[..name.len()].copy_from_slice(&name);
                 let descriptor = FILEDESCRIPTORW {
                     cFileName: filename,
-                    dwFlags: (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_UNICODE.0) as u32,
+                    dwFlags: (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_PROGRESSUI.0 | FD_UNICODE.0)
+                        as u32,
                     dwFileAttributes: 0x80, // FILE_ATTRIBUTE_NORMAL
                     nFileSizeHigh: (file.length >> 32) as u32,
                     nFileSizeLow: file.length as u32,
@@ -350,15 +409,21 @@ impl IDataObject_Impl for FileDataObject_Impl {
             medium(&descriptors)
         } else if format.cfFormat == self.formats.contents {
             let index = usize::try_from(format.lindex).map_err(|_| DV_E_LINDEX)?;
-            let files = self.descriptions(false)?;
+            let batch = operation.unwrap_or_else(|| self.remote.batch());
+            let files = self.descriptions(&batch, false)?;
             if index >= files.len() {
                 return Err(DV_E_LINDEX.into());
             }
-            let file = self.remote.open(index).map_err(|_| STG_E_READFAULT)?;
+            // descriptions has already loaded the manifest without blocking the apartment.
+            let file = batch
+                .open(index, None)
+                .map_err(|_| self.read_error(&batch))?;
             let stream = IStream::from(FileStream {
                 file: Arc::new(file),
+                batch,
                 source: self.remote.clone(),
                 offset: Cell::new(0),
+                busy: Cell::new(false),
             });
             Ok(STGMEDIUM {
                 tymed: TYMED_ISTREAM.0 as u32,
@@ -425,30 +490,96 @@ fn medium(bytes: &[u8]) -> WinResult<STGMEDIUM> {
     })
 }
 
+// The event is shared with the Rust worker until it sends or drops its reply.
+struct EventHandle(usize);
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0 as _) };
+    }
+}
+
+struct ReplyEvent(Arc<EventHandle>);
+
+impl ReplyEvent {
+    fn new() -> WinResult<Self> {
+        let handle = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if handle.is_null() {
+            return Err(windows::core::Error::from_win32());
+        }
+        Ok(Self(Arc::new(EventHandle(handle as usize))))
+    }
+}
+
+impl FileRequestWait for ReplyEvent {
+    fn wake_on_reply(&self) -> Box<dyn FnOnce() + Send> {
+        let handle = self.0.clone();
+        Box::new(move || unsafe {
+            SetEvent(handle.0 as _);
+        })
+    }
+
+    fn wait_for_reply(&self, timeout: Duration) -> Result<()> {
+        // A plain blocking wait would prevent EndOperation from entering the OLE STA.
+        unsafe {
+            CoWaitForMultipleHandles(
+                COWAIT_DISPATCH_CALLS.0 as u32,
+                timeout.as_millis() as u32,
+                &[HANDLE(self.0 .0 as _)],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn batch_error(batch: &RemoteFileBatch, source: &RemoteFiles) -> HRESULT {
+    if batch.cancelled() {
+        HRESULT::from_win32(ERROR_CANCELLED)
+    } else if !source.authorized() {
+        STG_E_REVERTED
+    } else {
+        STG_E_READFAULT
+    }
+}
+
+struct StreamCall<'a>(&'a Cell<bool>);
+
+impl Drop for StreamCall<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 #[implement(IStream)]
 struct FileStream {
     file: Arc<RemoteFile>,
+    batch: Arc<RemoteFileBatch>,
     source: Arc<RemoteFiles>,
     offset: Cell<u64>,
+    busy: Cell<bool>,
 }
 
 impl FileStream {
+    fn begin_call(&self) -> WinResult<StreamCall<'_>> {
+        if self.busy.replace(true) {
+            return Err(STG_E_INUSE.into());
+        }
+        Ok(StreamCall(&self.busy))
+    }
+
     fn read(&self, output: &mut [u8]) -> WinResult<usize> {
-        if !self.source.authorized() {
-            return Err(STG_E_REVERTED.into());
+        if self.batch.cancelled() || !self.source.authorized() {
+            return Err(batch_error(&self.batch, &self.source).into());
         }
         let mut offset = self.offset.get();
         let bytes = output
             .len()
             .min(self.file.description().length.saturating_sub(offset) as usize);
         for piece in output[..bytes].chunks_mut(CHUNK) {
-            self.file.read(offset, piece).map_err(|_| {
-                if self.source.authorized() {
-                    STG_E_READFAULT
-                } else {
-                    STG_E_REVERTED
-                }
-            })?;
+            let event = ReplyEvent::new()?;
+            self.file
+                .read_with_wait(offset, piece, Some(&event))
+                .map_err(|_| batch_error(&self.batch, &self.source))?;
             offset += piece.len() as u64;
         }
         self.offset.set(offset);
@@ -469,6 +600,10 @@ impl ISequentialStream_Impl for FileStream_Impl {
         if output.is_null() || requested as usize > isize::MAX as usize {
             return STG_E_INVALIDPOINTER;
         }
+        let _call = match self.begin_call() {
+            Ok(call) => call,
+            Err(error) => return error.code(),
+        };
         let output =
             unsafe { std::slice::from_raw_parts_mut(output.cast::<u8>(), requested as usize) };
         match self.read(output) {
@@ -496,6 +631,7 @@ impl ISequentialStream_Impl for FileStream_Impl {
 
 impl IStream_Impl for FileStream_Impl {
     fn Seek(&self, delta: i64, origin: STREAM_SEEK, result: *mut u64) -> WinResult<()> {
+        let _call = self.begin_call()?;
         let base = match origin {
             STREAM_SEEK_SET => 0,
             STREAM_SEEK_CUR => self.offset.get(),
@@ -530,6 +666,7 @@ impl IStream_Impl for FileStream_Impl {
         let mut total_read = 0u64;
         let mut total_written = 0u64;
         let mut copy = || -> WinResult<()> {
+            let _call = self.begin_call()?;
             let target = target.ok_or(E_POINTER)?;
             let mut buffer = [0u8; 64 * 1024];
             while total_read < requested {
@@ -608,13 +745,16 @@ impl IStream_Impl for FileStream_Impl {
     }
 
     fn Clone(&self) -> WinResult<IStream> {
-        if !self.source.authorized() {
-            return Err(STG_E_REVERTED.into());
+        let _call = self.begin_call()?;
+        if self.batch.cancelled() || !self.source.authorized() {
+            return Err(batch_error(&self.batch, &self.source).into());
         }
         Ok(IStream::from(FileStream {
             file: self.file.clone(),
+            batch: self.batch.clone(),
             source: self.source.clone(),
             offset: Cell::new(self.offset.get()),
+            busy: Cell::new(false),
         }))
     }
 }

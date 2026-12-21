@@ -42,7 +42,8 @@ struct Batch {
 };
 
 struct Source {
-    Source(bool failRead, bool slowRead) : failRead(failRead), slowRead(slowRead) {}
+    Source(bool failRead, bool slowRead, bool progressFlag, bool asyncOffer)
+        : failRead(failRead), slowRead(slowRead), progressFlag(progressFlag), asyncOffer(asyncOffer) {}
     std::shared_ptr<Batch> openBatch() {
         auto batch = active.lock();
         if (!batch || !batch->current()) {
@@ -56,6 +57,8 @@ struct Source {
 
     const bool failRead;
     const bool slowRead;
+    const bool progressFlag;
+    const bool asyncOffer;
     bool revoked = false;
     unsigned lastBatch = 0;
     std::weak_ptr<Batch> active;
@@ -108,8 +111,16 @@ public:
         }
 
         ULONG actual = static_cast<ULONG>(std::min<LONGLONG>(requested, available));
-        if (source_->slowRead) Sleep(150);
+        if (source_->slowRead) {
+            HANDLE delay = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!delay) return HRESULT_FROM_WIN32(GetLastError());
+            DWORD signaled = 0;
+            const HRESULT waited = CoWaitForMultipleHandles(COWAIT_DISPATCH_CALLS, 150, 1, &delay, &signaled);
+            CloseHandle(delay);
+            if (waited != RPC_S_CALLPENDING && FAILED(waited)) return waited;
+        }
         if (source_->revokedOrStopped()) return STG_E_REVERTED;
+        if (batch_->failed) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
         auto* bytes = static_cast<unsigned char*>(output);
         std::printf("read batch=%u index=%ld offset=%lld bytes=%lu\n",
                     batch_->id, index_, offset_, actual);
@@ -220,7 +231,8 @@ HRESULT hglobal(const void* data, SIZE_T bytes, STGMEDIUM* output) {
     return S_OK;
 }
 
-class FileClipboard final : public ComObject<IDataObject, FileClipboard> {
+class FileClipboard final : public ComObject<IDataObject, FileClipboard>,
+                            public IDataObjectAsyncCapability {
 public:
     explicit FileClipboard(std::shared_ptr<Source> source) : source_(std::move(source)) {}
 
@@ -228,12 +240,59 @@ public:
     CLIPFORMAT descriptor() const { return descriptor_; }
     CLIPFORMAT contents() const { return contents_; }
 
+    ULONG STDMETHODCALLTYPE AddRef() override { return ComObject::AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override { return ComObject::Release(); }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override {
         if (!result) return E_POINTER;
         *result = nullptr;
-        if (iid != IID_IUnknown && iid != IID_IDataObject) return E_NOINTERFACE;
-        *result = static_cast<IDataObject*>(this);
+        if (iid == IID_IUnknown || iid == IID_IDataObject) {
+            *result = static_cast<IDataObject*>(this);
+        } else if (iid == __uuidof(IDataObjectAsyncCapability) && source_->asyncOffer) {
+            std::puts("query-async");
+            *result = static_cast<IDataObjectAsyncCapability*>(this);
+        } else {
+            return E_NOINTERFACE;
+        }
         AddRef();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetAsyncMode(BOOL enabled) override {
+        asyncMode_ = enabled;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetAsyncMode(BOOL* enabled) override {
+        if (!enabled) return E_POINTER;
+        *enabled = asyncMode_;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE StartOperation(IBindCtx*) override {
+        if (operation_) return STG_E_INUSE;
+        try {
+            operation_ = source_->openBatch();
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        std::printf("operation-start batch=%u\n", operation_->id);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE InOperation(BOOL* active) override {
+        if (!active) return E_POINTER;
+        *active = operation_ ? TRUE : FALSE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE EndOperation(HRESULT result, IBindCtx*, DWORD effect) override {
+        if (operation_) {
+            std::printf("operation-end batch=%u result=0x%08lx effect=%lu\n",
+                        operation_->id, static_cast<unsigned long>(result), effect);
+            if (FAILED(result)) operation_->failed = true;
+            operation_.reset();
+        }
         return S_OK;
     }
 
@@ -268,6 +327,7 @@ public:
             for (size_t i = 0; i < std::size(files); ++i) {
                 auto& descriptor = group.descriptors[i];
                 descriptor.dwFlags = FD_FILESIZE | FD_ATTRIBUTES | FD_UNICODE;
+                if (source_->progressFlag) descriptor.dwFlags |= FD_PROGRESSUI;
                 descriptor.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
                 descriptor.nFileSizeHigh = static_cast<DWORD>(files[i].size >> 32);
                 descriptor.nFileSizeLow = static_cast<DWORD>(files[i].size);
@@ -278,7 +338,8 @@ public:
         }
         if (format->cfFormat == contents_) {
             try {
-                auto* stream = new FileStream(source_, source_->openBatch(), format->lindex);
+                auto batch = operation_ ? operation_ : source_->openBatch();
+                auto* stream = new FileStream(source_, std::move(batch), format->lindex);
                 output->tymed = TYMED_ISTREAM;
                 output->pstm = stream;
                 return S_OK;
@@ -320,6 +381,8 @@ private:
     const CLIPFORMAT effect_ = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"Preferred DropEffect"));
     const CLIPFORMAT origin_ = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"MouseKeyboard.FileProbe"));
     std::shared_ptr<Source> source_;
+    std::shared_ptr<Batch> operation_;
+    BOOL asyncMode_ = TRUE;
 };
 
 bool selfTest(FileClipboard& clipboard, Source& source) {
@@ -402,14 +465,16 @@ bool pumpClipboard(FileClipboard& clipboard, Source& source) {
 int main(int argc, char** argv) {
     const bool test = argc == 2 && std::strcmp(argv[1], "--self-test") == 0;
     const bool failRead = argc == 2 && std::strcmp(argv[1], "--fail-read") == 0;
-    const bool slowRead = argc == 2 && std::strcmp(argv[1], "--slow") == 0;
+    const bool progress = argc == 2 && std::strcmp(argv[1], "--progress-flag") == 0;
+    const bool native = argc == 2 && std::strcmp(argv[1], "--native") == 0;
+    const bool slowRead = progress || native || (argc == 2 && std::strcmp(argv[1], "--slow") == 0);
     if (argc != 1 && !test && !failRead && !slowRead) {
-        std::fputs("usage: explorer-probe [--self-test|--fail-read|--slow]\n", stderr);
+        std::fputs("usage: explorer-probe [--self-test|--fail-read|--slow|--progress-flag|--native]\n", stderr);
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (FAILED(OleInitialize(nullptr))) return 1;
-    auto source = std::make_shared<Source>(failRead, slowRead);
+    auto source = std::make_shared<Source>(failRead, slowRead, progress || native, native);
     auto* clipboard = new FileClipboard(source);
     const bool ok = clipboard->valid() && (test ? selfTest(*clipboard, *source) : pumpClipboard(*clipboard, *source));
     clipboard->Release();

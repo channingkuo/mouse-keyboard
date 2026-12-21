@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      update_public_key: ${{ steps.version.outputs.update_public_key }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,6 +23,7 @@ jobs:
         id: version
         env:
           PUSH_BEFORE: ${{ github.event.before }}
+          MKB_UPDATE_PUBLIC_KEY: ${{ vars.MKB_UPDATE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           version_output=$(python3 scripts/version.py)
@@ -30,7 +32,9 @@ jobs:
             echo "::error::Write version-specific release notes in $notes before releasing."
             exit 1
           fi
+          [[ "$MKB_UPDATE_PUBLIC_KEY" =~ ^[0-9a-f]{64}$ ]]
           echo "$version_output" >> "$GITHUB_OUTPUT"
+          echo "update_public_key=$MKB_UPDATE_PUBLIC_KEY" >> "$GITHUB_OUTPUT"
 
   interop:
     name: Swift and Windows protocol tests
@@ -59,6 +63,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      MKB_UPDATE_PUBLIC_KEY: ${{ needs.version.outputs.update_public_key }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -120,6 +125,25 @@ jobs:
           pattern: installer-*
           path: dist
           merge-multiple: true
+      - name: Sign update manifest
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          MKB_UPDATE_PUBLIC_KEY: ${{ needs.version.outputs.update_public_key }}
+          MKB_UPDATE_PRIVATE_KEY: ${{ secrets.MKB_UPDATE_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "$MKB_UPDATE_PRIVATE_KEY" > "$keys/private.pem"
+          openssl pkey -in "$keys/private.pem" -pubout -outform DER > "$keys/public.der"
+          [[ $(xxd -p -c 256 "$keys/public.der") == "302a300506032b6570032100$MKB_UPDATE_PUBLIC_KEY" ]]
+          python3 packaging/update-manifest.py "$VERSION" dist
+          openssl pkeyutl -sign -rawin -inkey "$keys/private.pem" \
+            -in dist/update-manifest.json -out dist/update-manifest.json.sig
+          openssl pkeyutl -verify -rawin -keyform DER -pubin -inkey "$keys/public.der" \
+            -in dist/update-manifest.json -sigfile dist/update-manifest.json.sig
       - name: Verify assets and publish the new version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -144,6 +168,6 @@ jobs:
           )
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
-          gh release create "$tag" "${assets[@]}" SHA256SUMS.txt \
+          gh release create "$tag" "${assets[@]}" SHA256SUMS.txt update-manifest.json update-manifest.json.sig \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Mouse Keyboard $tag" \
             --notes-file "$notes" --generate-notes

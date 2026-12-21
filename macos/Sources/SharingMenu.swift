@@ -13,7 +13,11 @@ final class SharingMenu {
   private static let repository = URL(string: "https://github.com/channingkuo/mouse-keyboard")!
   private let menuWidth: CGFloat = 280
   let model: Model
-  init(model: Model) { self.model = model }
+  private let checkUpdate: () -> Void
+  init(model: Model, checkUpdate: @escaping () -> Void = {}) {
+    self.model = model
+    self.checkUpdate = checkUpdate
+  }
   private var s: Snapshot { model.state }
   private func t(_ zh: String, _ en: String) -> String { s.t(zh, en) }
 
@@ -281,6 +285,7 @@ final class SharingMenu {
     row(menu, versionLabel + " · " + author) { [model] in
       if !NSWorkspace.shared.open(Self.repository) { model.problem = openError }
     }
+    row(menu, t("检查更新…", "Check for Updates…"), action: checkUpdate)
     menu.addItem(.separator())
     row(menu, t("退出 Mouse Keyboard", "Quit Mouse Keyboard"), key: "q") { NSApp.terminate(nil) }
   }

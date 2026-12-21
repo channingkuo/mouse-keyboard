@@ -155,7 +155,6 @@ final class ClipboardSync {
   var statusChanged: ((ClipboardStatus) -> Void)?
   var issue: ((String) -> Void)?
   var progressChanged: ((Double?, (() -> Void)?) -> Void)?
-  var fileProgressChanged: ((Double?, (() -> Void)?) -> Void)?
 
   init(
     session: Session, tunnel: InputTunnel, enabled: Bool,
@@ -173,7 +172,6 @@ final class ClipboardSync {
 
     files.issue = { [weak self] in self?.issue?($0) }
     files.status = { [weak self] in self?.fileStatusChanged?($0) }
-    files.progress = { [weak self] in self?.fileProgressChanged?($0, $1) }
     session.clipboardReady = { [weak self] in self?.connected() }
     session.clipboardControl = { [weak self] in self?.control($0) }
     tunnel.dataStream = { [weak self, weak tunnel] stream in
@@ -502,11 +500,20 @@ final class ClipboardSync {
       let count = entry.fileCount, entry == latest, entry.version > preserveLocalThrough,
       pasteboard.changeCount == baseline else { return }
     pendingRemoteFile = nil
-    do {
-      baseline = try files.publish(entry.version, count: count, marker: remoteType, baseline: baseline)
-    } catch {
-      files.failed(error.localizedDescription)
-      cancel(entry.version)
+    let observed = baseline
+    Task { @MainActor [weak self] in
+      guard let self, self.latest == entry, !self.cancelled else { return }
+      do {
+        let published = try await self.files.publish(
+          entry.version, count: count, marker: remoteType, baseline: observed)
+        guard self.latest == entry, !self.cancelled,
+          self.pasteboard.changeCount == published else { return }
+        self.baseline = published
+      } catch {
+        guard self.latest == entry, !self.cancelled, self.pasteboard.changeCount == observed else { return }
+        self.files.failed(error.localizedDescription)
+        self.cancel(entry.version)
+      }
     }
   }
 
@@ -749,7 +756,7 @@ final class ClipboardProgress: NSObject {
   private var indicator: NSProgressIndicator?
   private var cancel: (() -> Void)?
 
-  @MainActor func update(_ fraction: Double?, cancel: (() -> Void)?, snapshot: Snapshot, files: Bool = false) {
+  @MainActor func update(_ fraction: Double?, cancel: (() -> Void)?, snapshot: Snapshot) {
     self.cancel = cancel
     guard let fraction else {
       panel?.orderOut(nil)
@@ -761,9 +768,7 @@ final class ClipboardProgress: NSObject {
       let panel = NSPanel(
         contentRect: NSRect(x: 0, y: 0, width: 284, height: 82),
         styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-      panel.title = files
-        ? snapshot.t("接收剪贴板文件", "Receiving clipboard files")
-        : snapshot.t("接收剪贴板图片", "Receiving clipboard image")
+      panel.title = snapshot.t("接收剪贴板图片", "Receiving clipboard image")
       panel.level = .floating
       panel.hidesOnDeactivate = false
       let indicator = NSProgressIndicator(frame: NSRect(x: 18, y: 46, width: 248, height: 16))

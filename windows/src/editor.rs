@@ -168,6 +168,10 @@ fn template(state: &EditorState, size: (u16, u16)) -> Template {
         text: t(language, "取消", "Cancel"),
     });
 
+    dialog_template(&caption(state), size, &items)
+}
+
+fn dialog_template(title: &str, size: (u16, u16), items: &[Item]) -> Template {
     let mut template = Template(Vec::new());
     template.dword(WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT | WS_VISIBLE);
     template.dword(0);
@@ -175,13 +179,101 @@ fn template(state: &EditorState, size: (u16, u16)) -> Template {
     for value in [0, 0, size.0, size.1, 0, 0] {
         template.word(value);
     }
-    template.text(&caption(state));
+    template.text(title);
     template.word(9); // point size, matching the shell UI font
     template.text("Segoe UI");
-    for item in &items {
+    for item in items {
         template.item(item);
     }
     template
+}
+
+pub fn confirm_update(
+    owner: HWND,
+    language: mouse_keyboard_core::Language,
+    tag: &str,
+    notes: &str,
+) -> io::Result<bool> {
+    let template = dialog_template(
+        &format!("{} {tag}", t(language, "已校验更新", "Verified update")),
+        (290, 162),
+        &[
+            Item {
+                style: WS_VISIBLE_CHILD | SS_LEFT_NOPREFIX,
+                rect: (8, 8, 274, 14),
+                id: ID_INFO,
+                class: CLASS_STATIC,
+                text: t(
+                    language,
+                    "安装前会结束当前共享会话。",
+                    "Installing will end the current sharing session.",
+                ),
+            },
+            Item {
+                style: WS_VISIBLE_CHILD
+                    | WS_TABSTOP
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | ES_MULTILINE as u32
+                    | ES_READONLY as u32,
+                rect: (8, 26, 274, 104),
+                id: FIELD_BASE,
+                class: CLASS_EDIT,
+                text: notes.to_owned(),
+            },
+            Item {
+                style: WS_VISIBLE_CHILD | WS_TABSTOP,
+                rect: (115, 138, 83, 16),
+                id: ID_OK,
+                class: CLASS_BUTTON,
+                text: t(language, "退出并安装", "Quit and Install"),
+            },
+            Item {
+                style: WS_VISIBLE_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                rect: (209, 138, 73, 16),
+                id: ID_CANCEL,
+                class: CLASS_BUTTON,
+                text: t(language, "稍后", "Later"),
+            },
+        ],
+    );
+    let result = unsafe {
+        DialogBoxIndirectParamW(
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ptr::null()),
+            template.0.as_ptr().cast(),
+            owner,
+            Some(confirm_update_callback),
+            0,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result == 1)
+}
+
+unsafe extern "system" fn confirm_update_callback(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    _: LPARAM,
+) -> isize {
+    match msg {
+        WM_INITDIALOG => {
+            center(hwnd);
+            SetFocus(GetDlgItem(hwnd, control(ID_CANCEL)));
+        }
+        WM_COMMAND if w as u16 == ID_OK => {
+            EndDialog(hwnd, 1);
+            return 1;
+        }
+        WM_CLOSE | WM_COMMAND if msg == WM_CLOSE || w as u16 == ID_CANCEL => {
+            EndDialog(hwnd, 0);
+            return 1;
+        }
+        _ => {}
+    }
+    0
 }
 
 fn caption(state: &EditorState) -> String {

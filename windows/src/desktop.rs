@@ -1,6 +1,6 @@
 //! Tray event loop: owns the notification icon, the menu window and command dispatch.
 
-use crate::{clipboard_progress, editor, icon, menu, permissions, startup};
+use crate::{clipboard_progress, editor, icon, menu, permissions, startup, update};
 use mouse_keyboard_core::{Command, Language, Runtime};
 use std::{io, ptr, sync::Arc};
 use windows_sys::Win32::{
@@ -109,10 +109,13 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
             PostMessageW(window_address as HWND, REFRESH, 0, 0);
         },
     )?;
+    let mut reported_ready = false;
+    let mut update_check: Option<update::Check> = None;
+    let mut update_panel = None;
     let mut problem = None;
     let mut progress_panel = None;
     let mut message = MSG::default();
-    loop {
+    'tray: loop {
         match unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } {
             -1 => return Err(io::Error::last_os_error().into()),
             0 => break,
@@ -146,6 +149,21 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
                     Some(menu::Action::Firewall) => permissions::open(hwnd, language)
                         .err()
                         .map(|error| error.to_string()),
+                    Some(menu::Action::CheckUpdate) => {
+                        if update_check.is_none() {
+                            update_check = Some(update::Check::start(hwnd));
+                        }
+                        clipboard_progress::Panel::show(
+                            &mut update_panel,
+                            hwnd,
+                            instance,
+                            language,
+                            0,
+                            &t(language, "正在检查更新", "Checking for updates"),
+                            update::CANCEL,
+                        );
+                        problem
+                    }
                     Some(menu::Action::OpenRepository) => {
                         let status = unsafe {
                             ShellExecuteW(
@@ -191,6 +209,79 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let _ = tray.refresh(&runtime.snapshot(), problem.is_some());
             }
+            (window, update::CANCEL) if window == hwnd => {
+                if let Some(check) = &update_check {
+                    check
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                update_panel = None;
+            }
+            (window, update::EVENT) if window == hwnd => {
+                let language = runtime.snapshot().language;
+                if let Some(check) = &mut update_check {
+                    use update::Notice;
+                    while let Ok(notice) = check.notices.try_recv() {
+                        let cancelled = check.cancel.load(std::sync::atomic::Ordering::Relaxed);
+                        match notice {
+                            Notice::Notes(tag, notes) => {
+                                check.summary = Some((tag, notes));
+                                continue;
+                            }
+                            Notice::Progress(received, total) => {
+                                if let Some(panel) = &update_panel {
+                                    panel.position(received, total);
+                                }
+                                continue;
+                            }
+                            Notice::Ready(download) if !cancelled => {
+                                drop(update_panel.take());
+                                match update::confirm(
+                                    hwnd,
+                                    language,
+                                    check.summary.as_ref(),
+                                    download,
+                                ) {
+                                    Ok(true) => break 'tray,
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        update::message(hwnd, language, &error.to_string(), true)
+                                    }
+                                }
+                            }
+                            Notice::Current if !cancelled => {
+                                drop(update_panel.take());
+                                update::message(
+                                    hwnd,
+                                    language,
+                                    &t(language, "已是最新版本", "You're up to date"),
+                                    false,
+                                );
+                            }
+                            Notice::Error(error) if !cancelled => {
+                                drop(update_panel.take());
+                                update::message(
+                                    hwnd,
+                                    language,
+                                    &format!(
+                                        "{}\n{error}",
+                                        t(
+                                            language,
+                                            "更新失败。可从菜单重试。",
+                                            "Update failed. Retry from the tray menu."
+                                        )
+                                    ),
+                                    true,
+                                );
+                            }
+                            _ => {}
+                        }
+                        update_panel = None;
+                        update_check = None;
+                        break;
+                    }
+                }
+            }
             (window, clipboard_progress::UPDATE) if window == hwnd => {
                 clipboard_progress::Panel::refresh(
                     &mut progress_panel,
@@ -211,7 +302,12 @@ fn event_loop() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             (window, REFRESH) if window == hwnd => {
-                let _ = tray.refresh(&runtime.snapshot(), problem.is_some());
+                let snapshot = runtime.snapshot();
+                if snapshot.ready && !reported_ready {
+                    reported_ready = true;
+                    update::ready();
+                }
+                let _ = tray.refresh(&snapshot, problem.is_some());
             }
             (window, TASKBAR_READY) if window == hwnd => {
                 let _ = tray.register();

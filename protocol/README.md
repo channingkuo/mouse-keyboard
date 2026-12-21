@@ -42,4 +42,4 @@ v2 的首条应用控制流以单字节 `0x49` 标识，随后是原输入有界
 
 使用 `bash protocol/test_legacy.sh` 比对冻结 v1，`bash protocol/test_multistream.sh` 验证同连接多流与取消，`bash protocol/test_clipboard.sh` 使用原生 Swift 和 Rust 会话在两个方向执行 v1 引导与 v2 剪贴板回环。生产回环用合成中文文本及 PNG，macOS 使用隔离命名剪贴板。Windows 的真实桌面剪贴板和双机时延另测。
 
-使用 `bash protocol/test_clipboard_files.sh` 在两个拨号方向验证正式 v3 会话、隔离剪贴板、Finder 占位事件和双向按需文件读取。脚本在本机模拟目标占位创建，真实 Finder 菜单和 Windows 资源管理器行为另作桌面验收。
+使用 `bash protocol/test_clipboard_files.sh` 在两个拨号方向验证正式 v3 会话、隔离剪贴板、实际只读 WebDAV 挂载和双向按需文件读取。macOS 用 Finder 可读取的文件 URL 发布条目，通过回环卷读取正文。每次粘贴使用一个 v3 批次，重复和重叠范围共用同一份缓存，最后一个正文请求取消时终止对应文件流。可通过 [Finder 桌面回环步骤](../scripts/clipboard-file-probe/README.md) 验证系统停止和重贴。

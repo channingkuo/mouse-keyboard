@@ -18,15 +18,16 @@ final class ClipboardFiles {
   private var lastOutgoingBatch: UInt64 = 0
   private var baseline: Int?
   private(set) var ready = false
-  private var finder: ClipboardFinder?
+  private var webDAV: ClipboardWebDAV?
+  private var manifestChannel: ClipboardFileChannel?
   private var outgoingSource: (ClipboardFileRevision, [ClipboardLocalFile], Int)?
   private var servingRevision: ClipboardFileRevision?
   var currentGeneration: UInt64 { generation }
   private var serving: ClipboardFileChannel?
+  private var waitingStream: NWConnection?
   private var receiveGeneration = UInt64(0)
   var issue: ((String) -> Void)?
   var status: ((ClipboardFilesStatus) -> Void)?
-  var progress: ((Double?, (() -> Void)?) -> Void)?
 
   init(_ session: Session, _ tunnel: InputTunnel, _ pasteboard: NSPasteboard, enabled: Bool) {
     self.session = session
@@ -77,9 +78,13 @@ final class ClipboardFiles {
   func revoke(preservePending: Bool = false) {
     receiveGeneration &+= 1
     outgoingSource = nil
-    finder?.stop()
-    finder = nil
+    manifestChannel?.close()
+    manifestChannel = nil
+    webDAV?.stop()
+    webDAV = nil
     if !preservePending || servingRevision != nil {
+      if let waitingStream { tunnel.retire(waitingStream, credit: true) }
+      waitingStream = nil
       serving?.close()
       serving = nil
       servingRevision = nil
@@ -87,7 +92,7 @@ final class ClipboardFiles {
     if ready { status?(.ready) }
   }
 
-  func ownsVersion(_ version: Int) -> Bool { finder?.version == version }
+  func ownsVersion(_ version: Int) -> Bool { webDAV?.version == version }
 
   private func publishAvailability() {
     guard !ready else { return }
@@ -143,33 +148,57 @@ final class ClipboardFiles {
     outgoingSource = (revision(version), files, systemVersion)
   }
 
-  func publish(_ version: UInt64, count: Int, marker: NSPasteboard.PasteboardType, baseline: Int) throws -> Int {
+  @MainActor func publish(
+    _ version: UInt64, count: Int, marker: NSPasteboard.PasteboardType, baseline: Int
+  ) async throws -> Int {
     guard ready else { throw Failure("Clipboard file session unavailable") }
     let revision = revision(version)
     let current = receiveGeneration
-    let finder = try ClipboardFinder(
-      pasteboard: pasteboard, count: count, open: { [weak self] in
-        guard let self, self.ready, self.receiveGeneration == current,
-          let connection = self.tunnel.openData()
-        else { return nil }
-        self.lastOutgoingBatch += 1
-        return ClipboardFileChannel(connection, opening: ClipboardFileWire.stream(revision, self.lastOutgoingBatch)) {
-          [weak self] reset in self?.tunnel.retire(connection, credit: false, cancel: reset)
-        }
-      }, issue: { [weak self] error in self?.failed(error) },
-      progress: { [weak self] fraction, cancel in
-        guard let self else { return }
-        self.progress?(fraction, cancel)
-        if fraction != nil { self.status?(.reading) }
-        else if self.finder != nil { self.status?(.paste) }
+    let open = { [weak self] () -> ClipboardFileChannel? in
+      guard let self, self.ready, self.receiveGeneration == current,
+        let connection = self.tunnel.openData()
+      else { return nil }
+      self.lastOutgoingBatch += 1
+      return ClipboardFileChannel(connection, opening: ClipboardFileWire.stream(revision, self.lastOutgoingBatch)) {
+        [weak self] reset in self?.tunnel.retire(connection, credit: false, cancel: reset)
+      }
+    }
+    guard let channel = open() else { throw Failure("Clipboard file session unavailable") }
+    manifestChannel = channel
+    let deadline = DispatchWorkItem { channel.close() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: deadline)
+    defer {
+      deadline.cancel()
+      channel.close()
+      if manifestChannel === channel { manifestChannel = nil }
+    }
+    try await channel.start()
+    let data = try await channel.request(1, Data(), limit: ClipboardFileWire.maxManifest)
+    let entries = try ClipboardFileWire.decode(data)
+    guard entries.count == count else { throw ClipboardFileWire.invalidManifest }
+    try await channel.endSend()
+    guard try await channel.receive(1) == nil else { throw Failure("Invalid clipboard file stream end") }
+    channel.close(graceful: true)
+    deadline.cancel()
+    guard current == receiveGeneration, pasteboard.changeCount == baseline else {
+      throw CancellationError()
+    }
+
+    let dav = try ClipboardWebDAV(pasteboard: pasteboard, entries: entries, open: open,
+      issue: { [weak self] error in self?.failed(error) },
+      activity: { [weak self] active in
+        guard let self, current == self.receiveGeneration else { return }
+        self.status?(active ? .reading : .paste)
       })
+    webDAV = dav
     do {
-      let observed = try finder.publish(marker: marker, expected: baseline)
-      self.finder = finder
+      let observed = try await dav.publish(marker: marker, expected: baseline)
+      guard current == receiveGeneration else { throw CancellationError() }
       status?(.paste)
       return observed
     } catch {
-      finder.stop()
+      dav.stop()
+      if webDAV === dav { webDAV = nil }
       throw error
     }
   }
@@ -180,7 +209,12 @@ final class ClipboardFiles {
   }
 
   private func receive(_ stream: NWConnection) {
-    guard ready, serving == nil else { tunnel.retire(stream, credit: true); return }
+    guard ready else { tunnel.retire(stream, credit: true); return }
+    if serving != nil {
+      if waitingStream == nil { waitingStream = stream }
+      else { tunnel.retire(stream, credit: true) }
+      return
+    }
     let channel = ClipboardFileChannel(stream) { [weak self] reset in
       self?.tunnel.retire(stream, credit: true, cancel: reset)
     }
@@ -192,11 +226,7 @@ final class ClipboardFiles {
       defer {
         limited.cancel()
         channel.close()
-        if self.serving === channel {
-          self.serving = nil
-          self.servingRevision = nil
-          if self.ready { self.status?(.ready) }
-        }
+        self.finishedServing(channel)
       }
       do {
         guard let bytes = try await channel.receive(32) else { return }
@@ -218,9 +248,22 @@ final class ClipboardFiles {
         self.lastIncomingBatch = batch
         self.servingRevision = value
         try await self.serve(channel, source.0, source.1)
+      } catch NWError.posix(.ECONNRESET), NWError.posix(.ENOTCONN) {
+        // A remote Finder Stop aborts this file stream independently of input.
       } catch {
         if !channel.closed { self.failed(error.localizedDescription) }
       }
+    }
+  }
+
+  private func finishedServing(_ channel: ClipboardFileChannel) {
+    guard serving === channel else { return }
+    serving = nil
+    servingRevision = nil
+    if ready { status?(.ready) }
+    if let waitingStream {
+      self.waitingStream = nil
+      receive(waitingStream)
     }
   }
 
@@ -271,17 +314,13 @@ final class ClipboardFiles {
     }
     try await channel.endSend()
     // The peer can open its next batch as soon as it observes this FIN.
-    if serving === channel {
-      serving = nil
-      servingRevision = nil
-      if ready { status?(.ready) }
-    }
+    finishedServing(channel)
     try await Task.sleep(nanoseconds: 25_000_000)
     channel.close(graceful: true)
   }
 
   func tick(_ now: Double) {
-    finder?.tick(now)
+    webDAV?.tick(now)
     serving?.checkTimeout(now)
   }
 }

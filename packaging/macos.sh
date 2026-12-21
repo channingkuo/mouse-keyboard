@@ -10,6 +10,9 @@ binary=${3:-macos/.build/release/MouseKeyboard}
 minimum=$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" {print $2}')
 [[ "$minimum" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
 
+update_key=${MKB_UPDATE_PUBLIC_KEY:-}
+[[ -z "$update_key" || "$update_key" =~ ^[0-9a-f]{64}$ ]]
+
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/volume/Mouse Keyboard.app"
@@ -34,6 +37,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
     <key>NSHumanReadableCopyright</key><string>© 2026 ChanningKuo</string>
+    <key>MouseKeyboardUpdateKey</key><string>$update_key</string>
     <key>MouseKeyboardAuthor</key><string>ChanningKuo</string>
     <key>LSMinimumSystemVersion</key><string>$minimum</string>
     <key>LSUIElement</key><true/>

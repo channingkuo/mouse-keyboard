@@ -44,7 +44,7 @@ final class Model {
 
   init(state: Snapshot = Snapshot()) { self.state = state }
 
-  func start() {
+  func start(onReady: @escaping () -> Void = {}) {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       do {
         let store = try Store()
@@ -55,6 +55,7 @@ final class Model {
           self.local = credentials
           self.configure(store, profile, identity.id)
           self.launch()
+          if self.state.ready { onReady() }
         }
       } catch {
         DispatchQueue.main.async { [weak self] in self?.problem = error.localizedDescription }
@@ -558,12 +559,6 @@ final class Model {
         self.state.clipboardStatus = status
       }
       sync.issue = { [weak self] description in self?.problem = description }
-      sync.fileProgressChanged = { [weak self] fraction, cancel in
-        guard let self else { return }
-        DispatchQueue.main.async {
-          self.progress.update(fraction, cancel: cancel, snapshot: self.state, files: true)
-        }
-      }
       sync.progressChanged = { [weak self] fraction, cancel in
         guard let self else { return }
         DispatchQueue.main.async {

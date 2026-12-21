@@ -392,17 +392,30 @@ async fn exercise_clipboard(fixture: &str, swift_dials: bool) {
 #[ignore = "requires the production Swift v3 clipboard file fixture"]
 async fn native_file_interop() {
     let fixture = std::env::var("SWIFT_CLIPBOARD_FIXTURE").unwrap();
+    if let Some(destination) = std::env::var_os("MK_CLIPBOARD_FINDER_TEST") {
+        tokio::time::timeout(
+            Duration::from_secs(115),
+            exercise_files(&fixture, true, Some(std::path::PathBuf::from(destination))),
+        )
+        .await
+        .expect("Finder desktop test timed out");
+        return;
+    }
     for swift_dials in [true, false] {
         tokio::time::timeout(
             Duration::from_secs(25),
-            exercise_files(&fixture, swift_dials),
+            exercise_files(&fixture, swift_dials, None),
         )
         .await
         .unwrap_or_else(|_| panic!("file interop timed out (Swift dials: {swift_dials})"));
     }
 }
 
-async fn exercise_files(fixture: &str, swift_dials: bool) {
+async fn exercise_files(
+    fixture: &str,
+    swift_dials: bool,
+    finder_destination: Option<std::path::PathBuf>,
+) {
     use super::{Desired, Focus, Sharing};
     use crate::{
         clipboard::{
@@ -513,11 +526,16 @@ async fn exercise_files(fixture: &str, swift_dials: bool) {
     assert_eq!(events.recv().await.as_deref(), Some("file-ready"));
 
     let reads = Arc::new(AtomicU64::new(0));
+    let length = if finder_destination.is_some() {
+        512 * 1024 * 1024
+    } else {
+        300_000
+    };
     board.copy(Arc::new(TestSelection {
         files: vec![
             FileDescription {
                 name: "图.bin".into(),
-                length: 300_000,
+                length,
             },
             FileDescription {
                 name: "空.txt".into(),
@@ -527,8 +545,67 @@ async fn exercise_files(fixture: &str, swift_dials: bool) {
         reads: reads.clone(),
         changed: AtomicBool::new(false),
     }));
+    if let Some(destination) = finder_destination {
+        assert_eq!(events.recv().await.as_deref(), Some("finder-ready"));
+        eprintln!(
+            "Finder clipboard ready in the desktop session. Paste into {}",
+            destination.display()
+        );
+        // Finder/WebDAV can probe the URL before a paste. Wait for a sustained copy.
+        while reads.load(Ordering::Relaxed) < 8 * 1024 * 1024 {
+            sleep(Duration::from_millis(50)).await;
+        }
+        let mut previous = reads.load(Ordering::Relaxed);
+        let mut last_read = tokio::time::Instant::now();
+        loop {
+            sleep(Duration::from_millis(50)).await;
+            let bytes = reads.load(Ordering::Relaxed);
+            assert!(
+                bytes < length,
+                "The source sent the entire file before Finder stopped"
+            );
+            if bytes != previous {
+                previous = bytes;
+                last_read = tokio::time::Instant::now();
+            } else if last_read.elapsed() > Duration::from_secs(1) {
+                break;
+            }
+        }
+        assert!(
+            !destination.join("图.bin").exists(),
+            "Finder left a partial file"
+        );
+        eprintln!("Finder canceled the source after {previous} bytes. Paste again.");
+        let file = destination.join("图.bin");
+        while !std::fs::metadata(&file).is_ok_and(|info| info.len() == length) {
+            sleep(Duration::from_millis(100)).await;
+        }
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut input = std::fs::File::open(file).unwrap();
+            let mut bytes = [0; 64 * 1024];
+            for _ in 0..length / bytes.len() as u64 {
+                input.read_exact(&mut bytes).unwrap();
+                assert!(bytes.iter().enumerate().all(|(i, byte)| *byte == i as u8));
+            }
+        })
+        .await
+        .unwrap();
+        let total = reads.load(Ordering::Relaxed);
+        assert!(
+            total <= previous + length,
+            "Finder retry made duplicate v3 reads"
+        );
+        eprintln!(
+            "Finder retry verified {length} bytes ({total} source bytes across both pastes)."
+        );
+        service.stop().await.unwrap();
+        assert_eq!(events.recv().await.as_deref(), Some("passed"));
+        assert!(child.0.wait().unwrap().success());
+        return;
+    }
     assert_eq!(events.recv().await.as_deref(), Some("pasted"));
-    assert_eq!(reads.load(Ordering::Relaxed), 600_000);
+    assert_eq!(reads.load(Ordering::Relaxed), length);
 
     let remote = loop {
         if let Some(remote) = board.remote() {
@@ -542,7 +619,14 @@ async fn exercise_files(fixture: &str, swift_dials: bool) {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "原件.bin");
         assert_eq!(files[0].length, 65_537);
-        let data = remote.open(0).unwrap();
+        let cancelled = remote.batch();
+        let first = cancelled.open(0, None).unwrap();
+        first.read(0, &mut [0; 1024]).unwrap();
+        cancelled.cancel();
+        assert!(first.read(1024, &mut [0]).is_err());
+        let retry = remote.batch();
+        retry.describe(true, None).unwrap();
+        let data = retry.open(0, None).unwrap();
         let mut body = vec![0; 65_537];
         data.read(0, &mut body).unwrap();
         assert!(body
