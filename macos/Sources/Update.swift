@@ -2,12 +2,17 @@ import AppKit
 import CryptoKit
 
 private let releaseHost = "https://github.com/channingkuo/mouse-keyboard/releases"
+private let latestReleasePage = URL(string: "\(releaseHost)/latest")!
 private let releaseAPI = URL(string: "https://api.github.com/repos/channingkuo/mouse-keyboard/releases/latest")!
 private let installerLimit = 256 * 1024 * 1024
 
 struct UpdateError: LocalizedError {
   let errorDescription: String?
   init(_ message: String) { errorDescription = message }
+}
+
+private struct UpdateRateLimit: LocalizedError {
+  let errorDescription: String? = "GitHub's update API is rate limited. Try again later."
 }
 
 private struct StableVersion: Comparable {
@@ -116,6 +121,24 @@ struct UpdateRelease: Decodable {
   let draft, prerelease: Bool
   let body: String?
   let assets: [Asset]
+  var fromPublicPage = false
+
+  private enum CodingKeys: String, CodingKey {
+    case tagName, draft, prerelease, body, assets
+  }
+
+  static func publicPageRedirect(_ response: URLResponse) throws -> Self {
+    guard let http = response as? HTTPURLResponse, [301, 302, 303, 307, 308].contains(http.statusCode),
+      let location = http.value(forHTTPHeaderField: "Location"),
+      let url = URL(string: location, relativeTo: latestReleasePage)?.absoluteURL
+    else { throw UpdateError("GitHub did not redirect to a public release") }
+    let tag = url.lastPathComponent
+    guard url.absoluteString == "\(releaseHost)/tag/\(tag)", tag.first == "v" else {
+      throw UpdateError("GitHub redirected to an unexpected release")
+    }
+    _ = try StableVersion(String(tag.dropFirst()))
+    return Self(tagName: tag, draft: false, prerelease: false, body: nil, assets: [], fromPublicPage: true)
+  }
 
   func newer(than installed: String) throws -> Bool {
     guard !draft, !prerelease, tagName.first == "v" else {
@@ -126,9 +149,12 @@ struct UpdateRelease: Decodable {
 
   func url(_ name: String, size: Int? = nil) throws -> URL {
     let address = "\(releaseHost)/download/\(tagName)/\(name)"
+    guard let url = URL(string: address) else { throw UpdateError("Invalid release asset URL") }
+    // In this path asset identity and size come from the independently signed manifest.
+    if fromPublicPage { return url }
     let matches = assets.filter { $0.name == name }
     guard matches.count == 1, let match = matches.first, match.browserDownloadUrl == address,
-      size == nil || match.size == size, let url = URL(string: address)
+      size == nil || match.size == size
     else { throw UpdateError("Missing or unexpected release asset: \(name)") }
     return url
   }
@@ -136,10 +162,14 @@ struct UpdateRelease: Decodable {
 
 final class UpdateRequests: NSObject, URLSessionDownloadDelegate {
   private let expectedBytes: Int64
+  private let followRedirects: Bool
   private let progress: (Int64, Int64) -> Void
 
-  init(expectedBytes: Int = 0, progress: @escaping (Int64, Int64) -> Void = { _, _ in }) {
+  init(expectedBytes: Int = 0, followRedirects: Bool = true,
+    progress: @escaping (Int64, Int64) -> Void = { _, _ in }
+  ) {
     self.expectedBytes = Int64(expectedBytes)
+    self.followRedirects = followRedirects
     self.progress = progress
   }
 
@@ -148,7 +178,7 @@ final class UpdateRequests: NSObject, URLSessionDownloadDelegate {
     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
   ) {
     let hosts = ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]
-    guard let url = request.url, url.scheme == "https", let host = url.host, hosts.contains(host),
+    guard followRedirects, let url = request.url, url.scheme == "https", let host = url.host, hosts.contains(host),
       url.user == nil, url.password == nil, url.port == nil || url.port == 443,
       task.countOfBytesReceived == 0
     else { completionHandler(nil); return }
@@ -174,17 +204,36 @@ final class UpdateRequests: NSObject, URLSessionDownloadDelegate {
   }()
 
   static func check(_ response: URLResponse) throws {
-    guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-      if status == 403 || status == 429 {
-        throw UpdateError("GitHub rate limit or access restriction. Try again later.")
-      }
-      throw UpdateError("GitHub HTTP \(status)")
+    guard let http = response as? HTTPURLResponse else { throw UpdateError("Invalid GitHub response") }
+    if http.statusCode == 429 || (http.statusCode == 403 &&
+      (http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" ||
+        http.value(forHTTPHeaderField: "Retry-After") != nil))
+    {
+      throw UpdateRateLimit()
+    }
+    guard http.statusCode == 200 else { throw UpdateError("GitHub HTTP \(http.statusCode)") }
+  }
+
+  static func latestRelease(using session: URLSession = UpdateRequests.session) async throws -> UpdateRelease {
+    do {
+      let decoder = JSONDecoder()
+      decoder.keyDecodingStrategy = .convertFromSnakeCase
+      let bytes = try await metadata(releaseAPI, limit: 1024 * 1024, using: session)
+      return try decoder.decode(UpdateRelease.self, from: bytes)
+    } catch is UpdateRateLimit {
+      try Task.checkCancellation()
+      var request = URLRequest(url: latestReleasePage, cachePolicy: .reloadIgnoringLocalCacheData)
+      request.httpMethod = "HEAD"
+      let (_, response) = try await session.data(for: request, delegate: UpdateRequests(followRedirects: false))
+      try Task.checkCancellation()
+      return try UpdateRelease.publicPageRedirect(response)
     }
   }
 
-  static func metadata(_ url: URL, limit: Int) async throws -> Data {
-    let (stream, response) = try await session.bytes(from: url, delegate: UpdateRequests())
+  static func metadata(_ url: URL, limit: Int, using session: URLSession = UpdateRequests.session) async throws -> Data {
+    var request = URLRequest(url: url)
+    if url == releaseAPI { request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept") }
+    let (stream, response) = try await session.bytes(for: request, delegate: UpdateRequests())
     try check(response)
     var content = Data()
     for try await byte in stream {
@@ -263,10 +312,7 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
       throw UpdateError("Run updates from an installed copy of Mouse Keyboard")
     }
     let key = try UpdateManifest.publicKey()
-    let decoder = JSONDecoder()
-    decoder.keyDecodingStrategy = .convertFromSnakeCase
-    let release = try decoder.decode(UpdateRelease.self,
-      from: await UpdateRequests.metadata(releaseAPI, limit: 1024 * 1024))
+    let release = try await UpdateRequests.latestRelease()
     guard try release.newer(than: installed) else {
       window.orderOut(nil)
       alert(t("已是最新版本", "You're up to date"), "")
@@ -298,6 +344,10 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
     notes.string = String((release.body ?? "").prefix(12_000))
     notes.isEditable = false
     notes.font = .systemFont(ofSize: 12)
+    if release.fromPublicPage, let url = URL(string: "\(releaseHost)/tag/\(release.tagName)") {
+      notes.textStorage?.setAttributedString(NSAttributedString(
+        string: t("在 GitHub 阅读版本说明", "Read the release notes on GitHub"), attributes: [.link: url]))
+    }
     let scroll = NSScrollView(frame: notes.frame)
     scroll.documentView = notes
     scroll.hasVerticalScroller = true
@@ -317,8 +367,8 @@ final class UpdateWindow: NSObject, NSWindowDelegate {
     alert.informativeText = text
     alert.addButton(withTitle: t("好", "OK"))
     if releasePage { alert.addButton(withTitle: t("打开发布页", "Open Release Page")) }
-    if alert.runModal() == .alertSecondButtonReturn, let url = URL(string: "\(releaseHost)/latest") {
-      NSWorkspace.shared.open(url)
+    if alert.runModal() == .alertSecondButtonReturn {
+      NSWorkspace.shared.open(latestReleasePage)
     }
   }
 }
@@ -347,4 +397,60 @@ func checkUpdateManifest() throws {
     (try? UpdateManifest.asset(raw, signature: Data(repeating: 0, count: 64),
       publicKey: key.publicKey.rawRepresentation, tag: tag, arch: "arm64")) == nil
   else { throw UpdateError("Accepted unverified update bytes") }
+}
+
+private final class RateLimitedReleaseFixture: URLProtocol {
+  override class func canInit(with request: URLRequest) -> Bool {
+    request.url == releaseAPI || request.url == latestReleasePage
+  }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url else { return }
+    let status: Int
+    let headers: [String: String]
+    if url == releaseAPI, request.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json" {
+      status = 403
+      headers = ["X-RateLimit-Remaining": "0"]
+    } else if url == latestReleasePage, request.httpMethod == "HEAD" {
+      status = 302
+      headers = ["Location": "\(releaseHost)/tag/v0.5.3"]
+    } else {
+      status = 500
+      headers = [:]
+    }
+    let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
+}
+
+func checkLatestReleaseFallback() async throws {
+  let configuration = URLSessionConfiguration.ephemeral
+  configuration.protocolClasses = [RateLimitedReleaseFixture.self]
+  let session = URLSession(configuration: configuration)
+  defer { session.invalidateAndCancel() }
+  let release = try await UpdateRequests.latestRelease(using: session)
+  let isNewer = try release.newer(than: "0.5.2")
+  let isSame = try !release.newer(than: "0.5.3")
+  let download = try release.url("update-manifest.json")
+  guard release.fromPublicPage, isNewer, isSame,
+    download.absoluteString == "\(releaseHost)/download/v0.5.3/update-manifest.json"
+  else { throw UpdateError("Unexpected release after API rate limiting") }
+
+  for location in ["https://example.com/releases/tag/v0.5.3", "\(releaseHost)/tag/v0.5.3-rc.1"] {
+    let response = HTTPURLResponse(url: latestReleasePage, statusCode: 302, httpVersion: nil,
+      headerFields: ["Location": location])!
+    guard (try? UpdateRelease.publicPageRedirect(response)) == nil else {
+      throw UpdateError("Accepted an unexpected public release redirect")
+    }
+  }
+  let denied = HTTPURLResponse(url: releaseAPI, statusCode: 403, httpVersion: nil, headerFields: nil)!
+  do {
+    try UpdateRequests.check(denied)
+    throw UpdateError("Accepted a denied GitHub request")
+  } catch let error as UpdateError where error.errorDescription == "GitHub HTTP 403" {}
 }
