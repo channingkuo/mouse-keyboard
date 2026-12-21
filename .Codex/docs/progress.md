@@ -1,6 +1,6 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-19（#14 Windows 修复与 Finder 原型）。
+最后更新：2026-12-21（#16 一键更新）。
 
 ## 当前状态
 
@@ -9,6 +9,8 @@
 0.3.0 原生菜单栏改造的验证结果见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。后续版本的验证结果见下方各阶段记录。
 
 ## 已完成
+
+- 2026-12-21 [#16](https://github.com/channingkuo/mouse-keyboard/issues/16) 一键更新实现 checkpoint。发布 CI 生成并签署包含三种安装包名称、大小和 SHA-256 的同一份清单，双端内置同一项目公钥。安装交给独立更新进程，确保旧进程已清理共享会话，并在新版初始化成功前保留旧文件。macOS 同卷交换应用包，Windows 用 NSIS 静默暂存后替换已安装文件。Rust 四项检查、46 项本机测试、Windows x64 交叉 Clippy、Swift 自检和协议回环通过。macOS Apple Silicon 用临时签名 DMG 实测替换成功、DMG 缺少应用和新版启动即退出，失败后核对旧版文件及版本。Windows 原生桌面、Intel Mac 和最低 macOS 仍待验收，正式发布前需配置 GitHub Actions 项目签名密钥。
 
 - 2026-12-19 [#14](https://github.com/channingkuo/mouse-keyboard/issues/14) macOS 正式接入阶段 checkpoint。使用仅监听回环地址的只读 WebDAV 卷，Finder 原生复制控制目标和取消。独立处理 WebDAV 元数据，避免 AppKit 在写剪贴板时同步检查文件 URL 而阻塞同一个线程。正文沿用 v3，重叠范围共用对齐块和每批次稀疏缓存。最后一个读连接中止时关闭相应 v3 流，Rust 源端停止，剪贴板条目仍可重新粘贴。在真实 Finder 和生产 Swift/Rust 回环中用 512 MiB 文件验证停止、目标清理和逐字节重贴。Rust 四项、Windows 交叉 Clippy 和 Swift/Rust 双向回环通过。真实 Windows 机器与 macOS 12 桌面仍待实测。
 

@@ -38,6 +38,15 @@ if ($env:CI -eq 'true') {
             throw "Executable has incorrect copyright metadata: $exe"
         }
     }
+    # Stage an update through the same NSIS path used by the in-app installer.
+    $stageDir = Join-Path $env:RUNNER_TEMP 'mouse-keyboard update stage'
+    $stage = Start-Process -FilePath $output -ArgumentList '/S', '/STAGEUPDATE', "/D=$stageDir" -Wait -PassThru
+    if ($stage.ExitCode -ne 0 -or
+        !(Test-Path (Join-Path $stageDir 'uninstall.exe')) -or
+        (Get-FileHash (Join-Path $stageDir 'mouse-keyboard.exe')).Hash -ne (Get-FileHash $binary).Hash -or
+        (Get-ItemProperty -LiteralPath $registration).DisplayIcon -ne $installed) {
+        throw 'Silent update staging failed or changed the installed registration'
+    }
     $uninstall = Start-Process -FilePath (Join-Path $testDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
     if ($uninstall.ExitCode -ne 0 -or (Test-Path $installed) -or (Test-Path $registration)) {
         throw 'Silent uninstaller smoke test failed'

@@ -24,8 +24,14 @@ mod registry;
 #[cfg(windows)]
 mod startup;
 
+#[cfg(any(windows, test))]
+mod update;
+
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if update::entry()? {
+        return Ok(());
+    }
     desktop::run()
 }
 

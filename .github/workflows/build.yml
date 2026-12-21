@@ -46,6 +46,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      MKB_UPDATE_PUBLIC_KEY: ${{ vars.MKB_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust

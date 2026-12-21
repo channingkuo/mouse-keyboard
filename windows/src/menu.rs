@@ -27,6 +27,7 @@ pub enum Action {
     Startup(bool),
     Firewall,
     OpenRepository,
+    CheckUpdate,
     CopyError(Rc<MenuText>),
     Quit,
 }
@@ -442,6 +443,13 @@ fn populate(
         false,
         true,
         Action::OpenRepository,
+    )?;
+    m.row(
+        root,
+        &tr("检查更新…", "Check for Updates…"),
+        false,
+        true,
+        Action::CheckUpdate,
     )?;
     m.separator(root)?;
     m.row(

@@ -44,7 +44,7 @@ final class Model {
 
   init(state: Snapshot = Snapshot()) { self.state = state }
 
-  func start() {
+  func start(onReady: @escaping () -> Void = {}) {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       do {
         let store = try Store()
@@ -55,6 +55,7 @@ final class Model {
           self.local = credentials
           self.configure(store, profile, identity.id)
           self.launch()
+          if self.state.ready { onReady() }
         }
       } catch {
         DispatchQueue.main.async { [weak self] in self?.problem = error.localizedDescription }
