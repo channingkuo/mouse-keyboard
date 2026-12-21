@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-keyboard"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "mouse-keyboard-core",
  "mouse-keyboard-platform",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-keyboard-core"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "directories",
  "if-addrs",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-keyboard-platform"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "mouse-keyboard-core",
  "png",
