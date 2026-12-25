@@ -1,14 +1,16 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-21（#16 一键更新）。
+最后更新：2026-12-21（#15 文件剪贴板吞吐）。
 
 ## 当前状态
 
-当前工作区版本为 0.5.2。macOS 使用独立的 SwiftPM 应用和 AppKit 菜单栏，Windows 使用 Rust 和 Win32 托盘。两端兼容 protocol/ 中的 v1 键鼠协议，并通过已认证的能力声明启用 v2 剪贴板。旧版 egui 和过渡桥接记录保留作历史参考。
+当前工作区版本为 0.5.5。macOS 使用独立的 SwiftPM 应用和 AppKit 菜单栏，Windows 使用 Rust 和 Win32 托盘。两端兼容 protocol/ 中的 v1 键鼠协议，并通过已认证的能力声明启用 v2 剪贴板。旧版 egui 和过渡桥接记录保留作历史参考。
 
 0.3.0 原生菜单栏改造的验证结果见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。后续版本的验证结果见下方各阶段记录。
 
 ## 已完成
+
+- 2026-12-21 [#15](https://github.com/channingkuo/mouse-keyboard/issues/15) 文件剪贴板吞吐 checkpoint。双端移除每方向 16 MiB/s 固定等待，沿用 v3 的 256 KiB 范围帧，在一个批次内预发最多 8 个请求，避免逐块等待往返；v3 的 QUIC 流／连接接收窗口设为 2／8 MiB，Quinn 文件流低于控制流优先级。Release 生产回环首次复制测得 Rust→Swift WebDAV 153–169 MiB/s、Swift→Rust core 222–234 MiB/s。当前及旧版 Swift 均复现挂载卷用 `FileManager.copyItem` 复制 32 MiB + 1 B 后得到 33 MiB 副本。双机网络、原生 Windows/Finder、带负载的输入 P95 和非整块文件待实测。测量路径与目标见[协议说明](../../protocol/README.md#局域网吞吐与输入响应)。
 
 - 2026-12-21 [#16](https://github.com/channingkuo/mouse-keyboard/issues/16) 一键更新实现 checkpoint。发布 CI 生成并签署包含三种安装包名称、大小和 SHA-256 的同一份清单，双端内置同一项目公钥。安装交给独立更新进程，确保旧进程已清理共享会话，并在新版初始化成功前保留旧文件。macOS 同卷交换应用包，Windows 用 NSIS 静默暂存后替换已安装文件。Rust 四项检查、46 项本机测试、Windows x64 交叉 Clippy、Swift 自检和协议回环通过。macOS Apple Silicon 用临时签名 DMG 实测替换成功、DMG 缺少应用和新版启动即退出，失败后核对旧版文件及版本。Windows 原生桌面、Intel Mac 和最低 macOS 仍待验收，正式发布前需配置 GitHub Actions 项目签名密钥。
 

@@ -4,7 +4,7 @@
 
 use super::{register, sequence, Memory, Result, MARKER};
 use mouse_keyboard_core::clipboard::{
-    FileDescription, FileRequestWait, RemoteFile, RemoteFileBatch, RemoteFiles,
+    FileDescription, FileRequestWait, RemoteFile, RemoteFileBatch, RemoteFiles, MAX_FILE_READ,
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -58,7 +58,6 @@ use windows_sys::Win32::{
     },
 };
 
-const CHUNK: usize = 256 * 1024;
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
 type WinResult<T> = windows::core::Result<T>;
 
@@ -575,7 +574,7 @@ impl FileStream {
         let bytes = output
             .len()
             .min(self.file.description().length.saturating_sub(offset) as usize);
-        for piece in output[..bytes].chunks_mut(CHUNK) {
+        for piece in output[..bytes].chunks_mut(MAX_FILE_READ) {
             let event = ReplyEvent::new()?;
             self.file
                 .read_with_wait(offset, piece, Some(&event))
@@ -668,7 +667,12 @@ impl IStream_Impl for FileStream_Impl {
         let mut copy = || -> WinResult<()> {
             let _call = self.begin_call()?;
             let target = target.ok_or(E_POINTER)?;
-            let mut buffer = [0u8; 64 * 1024];
+            let available = self
+                .file
+                .description()
+                .length
+                .saturating_sub(self.offset.get());
+            let mut buffer = vec![0; requested.min(available).min(MAX_FILE_READ as u64) as usize];
             while total_read < requested {
                 let length = (requested - total_read).min(buffer.len() as u64) as usize;
                 let actual = self.read(&mut buffer[..length])?;

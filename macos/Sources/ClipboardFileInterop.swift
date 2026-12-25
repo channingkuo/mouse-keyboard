@@ -4,6 +4,7 @@ import Network
 // Production v3 interoperability with a named pasteboard and the actual mounted files.
 final class ClipboardFileInterop {
   private static var fixture: ClipboardFileInterop?
+  private static let testBytes = 32 * 1024 * 1024
   private let local: Identity
   private let peer: String
   private let dial: Bool
@@ -147,11 +148,13 @@ final class ClipboardFileInterop {
           do {
             let directory = self.directory
             try await Task.detached {
-              try Self.copyAndVerify(urls, into: directory.appendingPathComponent("paste-1"))
+              try Self.copyAndVerify(urls, into: directory.appendingPathComponent("paste-1"), measure: true)
               try Self.copyAndVerify(urls, into: directory.appendingPathComponent("paste-2"))
             }.value
             let source = self.directory.appendingPathComponent("原件.bin")
-            try Data((0..<65_537).map { UInt8(truncatingIfNeeded: $0 * 3) }).write(to: source)
+            var data = Self.pattern(multiplier: 3)
+            data.append(0)
+            try data.write(to: source)
             self.pasteboard.clearContents()
             guard self.pasteboard.writeObjects([source as NSURL]) else {
               throw Failure("Local file copy failed")
@@ -167,17 +170,31 @@ final class ClipboardFileInterop {
     }
   }
 
-  private static func copyAndVerify(_ urls: [URL], into target: URL) throws {
+  private static func copyAndVerify(_ urls: [URL], into target: URL, measure: Bool = false) throws {
     try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+    let start = ProcessInfo.processInfo.systemUptime
     for url in urls {
       try FileManager.default.copyItem(at: url, to: target.appendingPathComponent(url.lastPathComponent))
     }
-    let expected = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0) })
+    let elapsed = ProcessInfo.processInfo.systemUptime - start
+    let expected = pattern(multiplier: 1)
     let payload = try Data(contentsOf: target.appendingPathComponent("图.bin"))
     let empty = try Data(contentsOf: target.appendingPathComponent("空.txt"))
     guard payload == expected, empty.isEmpty else {
-      throw Failure("Pasted file bytes did not match the source")
+      let difference = zip(payload, expected).enumerated().first { $0.element.0 != $0.element.1 }?.offset
+      throw Failure("Pasted file did not match (\(payload.count)/\(expected.count) bytes, first differing offset \(String(describing: difference)), empty file \(empty.count) bytes)")
     }
+    if measure {
+      let rate = Double(payload.count) / (1024 * 1024) / elapsed
+      fputs(String(format: "Rust → Swift WebDAV loopback %.1f MiB/s\n", rate), stderr)
+    }
+  }
+
+  private static func pattern(multiplier: Int) -> Data {
+    let block = Data((0..<(1024 * 1024)).map { UInt8(truncatingIfNeeded: $0 * multiplier) })
+    var data = Data(capacity: testBytes)
+    for _ in 0..<(testBytes / block.count) { data.append(block) }
+    return data
   }
 
   private func finish(_ error: Error?) {

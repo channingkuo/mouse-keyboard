@@ -12,7 +12,7 @@ use std::{
 use quinn::{Connection, RecvStream, SendStream};
 use tokio::{
     sync::{mpsc, watch},
-    time::{sleep, timeout, Instant},
+    time::{timeout, Instant},
 };
 
 use super::file_wire::{
@@ -22,7 +22,7 @@ use crate::Result;
 
 const IDLE: Duration = Duration::from_secs(30);
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
-const RATE: u64 = 16 * 1024 * 1024;
+pub const MAX_FILE_READ: usize = 8 * MAX_RANGE;
 const BYTE_BUDGET: u64 = MAX_BYTES * 4;
 const REQUEST_BUDGET: u64 = 1_048_576;
 
@@ -50,6 +50,7 @@ pub(super) async fn serve(
     last_batch: Arc<AtomicU64>,
     reading: Arc<AtomicBool>,
 ) -> Result<()> {
+    send.set_priority(-8)?;
     let mut header = [0; wire::STREAM_HEADER];
     header[0] = MARKER;
     timeout(Duration::from_secs(2), recv.read_exact(&mut header[1..])).await??;
@@ -133,7 +134,6 @@ pub(super) async fn serve(
                                     reading.store(true, Ordering::Relaxed);
                                 }
                                 let selected = selected.clone();
-                                let started = Instant::now();
                                 let read = timeout(
                                     IDLE,
                                     tokio::task::spawn_blocking(move || {
@@ -144,10 +144,6 @@ pub(super) async fn serve(
                                 match read {
                                     Ok(data) if data.len() == length => {
                                         bytes += length as u64;
-                                        let duration = Duration::from_nanos(
-                                            length as u64 * 1_000_000_000 / RATE,
-                                        );
-                                        sleep(duration.saturating_sub(started.elapsed())).await;
                                         success(data)
                                     }
                                     _ => {
@@ -479,8 +475,13 @@ impl RemoteFile {
         wait: Option<&dyn FileRequestWait>,
     ) -> Result<()> {
         self.batch.source.check_lease(&self.batch.lease)?;
-        wire::range(self.description(), offset, output.len())
-            .map_err(|_| "Clipboard file range invalid")?;
+        if output.len() > MAX_FILE_READ
+            || offset
+                .checked_add(output.len() as u64)
+                .is_none_or(|end| end > self.description().length)
+        {
+            return Err("Clipboard file range invalid".into());
+        }
         if output.is_empty() {
             return Ok(());
         }
@@ -513,6 +514,7 @@ struct ClientBatch {
 impl ClientBatch {
     async fn open(connection: &Connection, lease: Lease) -> Result<Self> {
         let (send, recv) = connection.open_bi().await?;
+        send.set_priority(-8)?;
         Ok(Self {
             lease,
             send,
@@ -525,28 +527,57 @@ impl ClientBatch {
     }
 
     async fn request(&mut self, kind: u8, payload: &[u8]) -> Result<Vec<u8>> {
+        if kind == READ {
+            return self.read_ranges(payload).await;
+        }
         self.sequence += 1;
         self.send
             .write_all(&wire::encode_frame(self.sequence, kind, payload))
             .await?;
-        let limit = if kind == DESCRIBE {
-            wire::MAX_MANIFEST
-        } else {
-            MAX_RANGE
-        };
-        let (number, reply_kind, mut bytes) = wire::read_frame(&mut self.recv, limit + 1)
-            .await?
-            .ok_or("Clipboard file stream closed")?;
-        if number != self.sequence || reply_kind != kind || bytes.first() != Some(&0) {
-            return Err("Clipboard file read failed".into());
+        self.reply(self.sequence, kind, wire::MAX_MANIFEST).await
+    }
+
+    async fn read_ranges(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+        let offset = u64::from_be_bytes(payload[4..12].try_into()?);
+        let length = u32::from_be_bytes(payload[12..16].try_into()?) as usize;
+        let first = self.sequence + 1;
+        let mut frames = Vec::new();
+        for start in (0..length).step_by(MAX_RANGE) {
+            let count = (length - start).min(MAX_RANGE);
+            let mut range = [0; 16];
+            range[..4].copy_from_slice(&payload[..4]);
+            range[4..12].copy_from_slice(&(offset + start as u64).to_be_bytes());
+            range[12..].copy_from_slice(&(count as u32).to_be_bytes());
+            self.sequence += 1;
+            frames.extend(wire::encode_frame(self.sequence, READ, &range));
         }
-        bytes.remove(0);
-        if kind == READ {
-            self.bytes += bytes.len() as u64;
+        self.send.write_all(&frames).await?;
+        let mut output = Vec::with_capacity(length);
+        for start in (0..length).step_by(MAX_RANGE) {
+            let count = (length - start).min(MAX_RANGE);
+            let data = self
+                .reply(first + (start / MAX_RANGE) as u64, READ, count)
+                .await?;
+            if data.len() != count {
+                return Err("Clipboard file response has incorrect length".into());
+            }
+            self.bytes += count as u64;
             if self.bytes > BYTE_BUDGET {
                 return Err("Clipboard file read exceeded byte budget".into());
             }
+            output.extend(data);
         }
+        Ok(output)
+    }
+
+    async fn reply(&mut self, sequence: u64, kind: u8, limit: usize) -> Result<Vec<u8>> {
+        let (number, reply_kind, mut bytes) = wire::read_frame(&mut self.recv, limit + 1)
+            .await?
+            .ok_or("Clipboard file stream closed")?;
+        if number != sequence || reply_kind != kind || bytes.first() != Some(&0) {
+            return Err("Clipboard file read failed".into());
+        }
+        bytes.remove(0);
         self.last_progress = Instant::now();
         Ok(bytes)
     }
@@ -562,8 +593,8 @@ impl ClientBatch {
 
     async fn finish(mut self) {
         let _ = self.send.finish();
-        // A canceled request can still have one range reply in flight. Drain it
-        // so the peer sees EOF and releases its single incoming batch before retry.
+        // Drain the outstanding range replies so the peer sees EOF and releases
+        // its single incoming batch before retry.
         let drained = timeout(Duration::from_secs(2), async {
             while self.recv.read_chunk(MAX_RANGE, true).await?.is_some() {}
             Ok::<(), quinn::ReadError>(())

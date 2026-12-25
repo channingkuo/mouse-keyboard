@@ -80,7 +80,7 @@ pub(crate) fn listen_with_protocols(
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(
         if protocols.contains(&INPUT_V2) || protocols.contains(&INPUT_V3) {
-            transport_v2()
+            transport_multiplexed(protocols.contains(&INPUT_V3))
         } else {
             transport(1)
         },
@@ -158,7 +158,7 @@ pub(crate) async fn dial_with_protocols(
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     config.transport_config(
         if protocols.contains(&INPUT_V2) || protocols.contains(&INPUT_V3) {
-            transport_v2()
+            transport_multiplexed(protocols.contains(&INPUT_V3))
         } else {
             transport(0)
         },
@@ -230,16 +230,22 @@ async fn accept_control(
     }
 }
 
-fn transport_v2() -> Arc<TransportConfig> {
+fn transport_multiplexed(files: bool) -> Arc<TransportConfig> {
+    const MIB: u32 = 1024 * 1024;
+    let (stream, connection, send) = if files {
+        (2 * MIB, 8 * MIB, 8 * MIB)
+    } else {
+        (256 * 1024, 2 * MIB, 2 * MIB)
+    };
     let mut config = TransportConfig::default();
     config
         .max_concurrent_bidi_streams(4_u8.into())
         .max_concurrent_uni_streams(4_u8.into())
         .datagram_receive_buffer_size(None)
         .max_idle_timeout(Some(VarInt::from_u32(5000).into()))
-        .stream_receive_window((256_u32 * 1024).into())
-        .receive_window((2_u32 * 1024 * 1024).into())
-        .send_window(2 * 1024 * 1024);
+        .stream_receive_window(stream.into())
+        .receive_window(connection.into())
+        .send_window(send.into());
     Arc::new(config)
 }
 
