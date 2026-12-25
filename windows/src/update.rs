@@ -2,6 +2,7 @@
 mod client;
 #[cfg(windows)]
 mod install;
+mod release;
 mod transaction;
 #[cfg(windows)]
 pub use {client::*, install::entry, install::ready};

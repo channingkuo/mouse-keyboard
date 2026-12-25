@@ -1,6 +1,6 @@
 # Progress — mouse-keyboard
 
-最后更新：2026-12-21（#15 文件剪贴板吞吐）。
+最后更新：2026-12-25（#16 Windows 检查更新）。
 
 ## 当前状态
 
@@ -9,6 +9,8 @@
 0.3.0 原生菜单栏改造的验证结果见[原生菜单栏](../../docs/maintenance/006-原生菜单栏.md)。后续版本的验证结果见下方各阶段记录。
 
 ## 已完成
+
+- 2026-12-25 [#16](https://github.com/channingkuo/mouse-keyboard/issues/16) Windows 检查更新 checkpoint。用户确认 macOS 实机更新通过，在 Windows 托盘检查更新时遇到 WinHTTP 12002 超时。Windows 在 GitHub API 超时或返回 403/429 时改由同一仓库的公开发布页重定向获取稳定版本，随后按签名清单校验并下载安装包。失败提示保留具体环节，便于区分版本查询与资产下载。已核实公开入口返回 v0.5.5 重定向，本机 Rust 四项检查及 Windows x64 交叉 Clippy 通过。原 Windows 机器的超时环节及端到端升级待复测。
 
 - 2026-12-21 [#15](https://github.com/channingkuo/mouse-keyboard/issues/15) 文件剪贴板吞吐 checkpoint。双端移除每方向 16 MiB/s 固定等待，沿用 v3 的 256 KiB 范围帧，在一个批次内预发最多 8 个请求，避免逐块等待往返；v3 的 QUIC 流／连接接收窗口设为 2／8 MiB，Quinn 文件流低于控制流优先级。Release 生产回环首次复制测得 Rust→Swift WebDAV 153–169 MiB/s、Swift→Rust core 222–234 MiB/s。当前及旧版 Swift 均复现挂载卷用 `FileManager.copyItem` 复制 32 MiB + 1 B 后得到 33 MiB 副本。双机网络、原生 Windows/Finder、带负载的输入 P95 和非整块文件待实测。测量路径与目标见[协议说明](../../protocol/README.md#局域网吞吐与输入响应)。
 
